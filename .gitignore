@@ -1,13 +1,20 @@
 target/
 .env
 .env.keys
+.env.example
 kalshi_private_key.txt
+use.txt
+*.pem
 claude.md
 .DS_Store
 positions.json
 .discovery_cache.json
+.preflight_analytics.json
+.preflight_analytics.*.json
+discovery_debug.log
 .restore_ws_to_rest/
 nul
 *.zip
 *.xlsx
 outdated saves/
+logs/
