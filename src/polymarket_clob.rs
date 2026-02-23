@@ -885,6 +885,9 @@ pub struct SharedAsyncClient {
     neg_risk_cache: std::sync::RwLock<HashMap<String, bool>>,
     /// Pre-cached taker fee bps by token_id
     fee_rate_cache: std::sync::RwLock<HashMap<String, u16>>,
+    /// Serialize Poly order submissions to prevent burst rejections from rate limiting.
+    /// Polymarket silently drops concurrent FOK orders from the same account.
+    order_semaphore: tokio::sync::Semaphore,
 }
 
 impl SharedAsyncClient {
@@ -895,6 +898,7 @@ impl SharedAsyncClient {
             chain_id,
             neg_risk_cache: std::sync::RwLock::new(HashMap::new()),
             fee_rate_cache: std::sync::RwLock::new(HashMap::new()),
+            order_semaphore: tokio::sync::Semaphore::new(1),
         }
     }
 
@@ -1088,6 +1092,11 @@ impl SharedAsyncClient {
         side: &str,
         order_type: PolyOrderType,
     ) -> Result<PolyFillAsync> {
+        // Serialize order submissions to prevent Polymarket from silently dropping
+        // concurrent FOK orders from the same account (rate limiting).
+        let _permit = self.order_semaphore.acquire().await
+            .map_err(|_| anyhow!("order semaphore closed"))?;
+
         // Check neg_risk cache first
         let neg_risk = {
             let cache = self.neg_risk_cache.read().unwrap();

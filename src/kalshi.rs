@@ -575,6 +575,33 @@ let data: T = serde_json::from_str(&body_txt)
         }
         Ok(resp)
     }
+    /// Fetch orderbook from REST API to verify WS state is current.
+    /// Returns (best_yes_bid, best_no_bid) in cents, or (0,0) if unavailable.
+    pub async fn get_orderbook_bids(&self, ticker: &str) -> Result<(i64, i64)> {
+        let path = format!("/markets/{}/orderbook?depth=1", ticker);
+        let resp: serde_json::Value = self.get(&path).await?;
+
+        let yes_bids = resp.get("orderbook")
+            .and_then(|ob| ob.get("yes"))
+            .and_then(|y| y.as_array());
+        let no_bids = resp.get("orderbook")
+            .and_then(|ob| ob.get("no"))
+            .and_then(|n| n.as_array());
+
+        // Each side is array of [price, qty] — last element is best bid (highest)
+        let best_yes_bid = yes_bids
+            .and_then(|arr| arr.last())
+            .and_then(|lvl| lvl.get(0))
+            .and_then(|p| p.as_i64())
+            .unwrap_or(0);
+        let best_no_bid = no_bids
+            .and_then(|arr| arr.last())
+            .and_then(|lvl| lvl.get(0))
+            .and_then(|p| p.as_i64())
+            .unwrap_or(0);
+
+        Ok((best_yes_bid, best_no_bid))
+    }
 }
 
 // === WebSocket Message Types ===

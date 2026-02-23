@@ -26,6 +26,80 @@ use crate::preflight_analytics::{PreflightRecord, OrderbookSnapshot, TradeOutcom
 
 use reqwest::Client;
 use serde_json::json;
+
+// =============================================================================
+// MARKET FAILURE TRACKER (auto-blacklist)
+// =============================================================================
+
+/// Tracks consecutive execution failures per market for adaptive cooldowns.
+struct MarketFailureEntry {
+    consecutive_failures: u32,
+    last_failure: Instant,
+    blacklisted_until: Option<Instant>,
+}
+
+struct MarketFailureTracker {
+    entries: HashMap<u16, MarketFailureEntry>,
+}
+
+impl MarketFailureTracker {
+    fn new() -> Self {
+        Self { entries: HashMap::new() }
+    }
+
+    /// Record a failure for a market. Returns the new cooldown duration.
+    fn record_failure(&mut self, market_id: u16) -> Duration {
+        let now = Instant::now();
+        let entry = self.entries.entry(market_id).or_insert(MarketFailureEntry {
+            consecutive_failures: 0,
+            last_failure: now,
+            blacklisted_until: None,
+        });
+
+        entry.consecutive_failures += 1;
+        entry.last_failure = now;
+
+        // Escalating cooldowns: 5 failures=5min, 10=1hr, 20=session (4hr)
+        let cooldown = if entry.consecutive_failures >= 20 {
+            Duration::from_secs(4 * 3600) // 4 hours (session blacklist)
+        } else if entry.consecutive_failures >= 10 {
+            Duration::from_secs(3600) // 1 hour
+        } else if entry.consecutive_failures >= 5 {
+            Duration::from_secs(300) // 5 minutes
+        } else {
+            Duration::from_secs(0) // use default cooldown
+        };
+
+        if !cooldown.is_zero() {
+            entry.blacklisted_until = Some(now + cooldown);
+        }
+
+        cooldown
+    }
+
+    /// Record a success for a market — resets the failure counter.
+    fn record_success(&mut self, market_id: u16) {
+        self.entries.remove(&market_id);
+    }
+
+    /// Check if a market is currently blacklisted. Returns remaining duration if so.
+    fn is_blacklisted(&self, market_id: u16) -> Option<Duration> {
+        let entry = self.entries.get(&market_id)?;
+        let until = entry.blacklisted_until?;
+        let now = Instant::now();
+        if now < until {
+            Some(until - now)
+        } else {
+            None
+        }
+    }
+
+    /// Get the consecutive failure count for a market.
+    fn failure_count(&self, market_id: u16) -> u32 {
+        self.entries.get(&market_id).map(|e| e.consecutive_failures).unwrap_or(0)
+    }
+}
+
 // =============================================================================
 // DISCORD NOTIFICATIONS
 // =============================================================================
@@ -34,6 +108,19 @@ fn order_debug_enabled() -> bool {
     std::env::var("ORDER_DEBUG")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+/// Per-league minimum profit: checks MIN_PROFIT_CENTS_{LEAGUE} first, falls back to global.
+fn min_profit_for_league(league: &str) -> i16 {
+    let global: i16 = std::env::var("MIN_PROFIT_CENTS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+
+    // Try league-specific override: MIN_PROFIT_CENTS_NBA, MIN_PROFIT_CENTS_EPL, etc.
+    let key = format!("MIN_PROFIT_CENTS_{}", league.to_uppercase());
+    std::env::var(&key)
+        .ok()
+        .and_then(|v| v.parse::<i16>().ok())
+        .unwrap_or(global)
 }
 
 fn exec_guaranteed_min_profit_cents(default_min: i16) -> i64 {
@@ -146,6 +233,9 @@ pub struct ExecutionEngine {
     analytics: Arc<crate::preflight_analytics::PreflightAnalytics>,
     detail_log_limiter: Mutex<HashMap<u16, Instant>>,
     snapshot_fail_limiter: Mutex<HashMap<(u16, String), Instant>>,
+
+    // Auto-blacklist: tracks consecutive failures per market
+    failure_tracker: Mutex<MarketFailureTracker>,
 }
 
 impl ExecutionEngine {
@@ -182,6 +272,7 @@ impl ExecutionEngine {
             analytics: Arc::new(crate::preflight_analytics::PreflightAnalytics::load()),
             detail_log_limiter: Mutex::new(HashMap::new()),
             snapshot_fail_limiter: Mutex::new(HashMap::new()),
+            failure_tracker: Mutex::new(MarketFailureTracker::new()),
         }
     }
 
@@ -259,10 +350,7 @@ impl ExecutionEngine {
 
         // Calculate profit
         let profit_cents = req.profit_cents();
-        let min_profit: i16 = std::env::var("MIN_PROFIT_CENTS")
-            .ok()
-            .and_then(|v| v.parse::<i16>().ok())
-            .unwrap_or(3);
+        let min_profit: i16 = min_profit_for_league(&pair.league);
         // ======================================================
         // DISCORD ALERT (fires when an exec-worthy request exists)
         // ======================================================
@@ -276,16 +364,51 @@ impl ExecutionEngine {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(0.20);
-        let poly_ratio: f64 = std::env::var("EXEC_ORDER_SIZE_RATIO_POLY")
+        let base_poly_ratio: f64 = std::env::var("EXEC_ORDER_SIZE_RATIO_POLY")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(default_ratio)
             .clamp(0.0, 1.0);
-        let kalshi_ratio: f64 = std::env::var("EXEC_ORDER_SIZE_RATIO_KALSHI")
+        let base_kalshi_ratio: f64 = std::env::var("EXEC_ORDER_SIZE_RATIO_KALSHI")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(default_ratio)
             .clamp(0.0, 1.0);
+
+        // Adaptive sizing: adjust ratios based on recent fill rate for this market
+        let adaptive_sizing_enabled: bool = std::env::var("EXEC_ADAPTIVE_SIZING")
+            .map(|v| v == "1" || v.to_lowercase() == "true")
+            .unwrap_or(true);
+
+        let (poly_ratio, kalshi_ratio) = if adaptive_sizing_enabled {
+            let fill_rate = self.analytics
+                .market_fill_rate(&pair.description, 500)
+                .or_else(|| {
+                    self.analytics.league_fill_rate(&pair.league, 1000)
+                });
+
+            match fill_rate {
+                Some((rate, _count)) if rate > 0.80 => {
+                    // High fill rate: scale up ratios (max 2.5x base, capped at 1.0)
+                    let multiplier = 1.0 + (rate - 0.80) * 7.5; // 0.80→1.0x, 1.0→2.5x
+                    (
+                        (base_poly_ratio * multiplier).min(1.0),
+                        (base_kalshi_ratio * multiplier).min(1.0),
+                    )
+                }
+                Some((rate, _count)) if rate < 0.30 => {
+                    // Low fill rate: scale down ratios (min 0.5x base)
+                    let multiplier = 0.5 + (rate / 0.30) * 0.5; // 0→0.5x, 0.30→1.0x
+                    (
+                        (base_poly_ratio * multiplier).max(0.05),
+                        (base_kalshi_ratio * multiplier).max(0.05),
+                    )
+                }
+                _ => (base_poly_ratio, base_kalshi_ratio), // Normal range or no data
+            }
+        } else {
+            (base_poly_ratio, base_kalshi_ratio)
+        };
 
         let market_state = &self.state.markets[market_id as usize];
         let (_poly_yes_ask, _poly_no_ask, poly_yes_size, poly_no_size) = market_state.poly.load();
@@ -304,37 +427,65 @@ impl ExecutionEngine {
             ArbType::PolyOnly => 0,
         };
 
-        let target_from = |size: u16, ratio: f64| -> i64 {
-            if size == 0 {
-                return 0;
-            }
-            let target = ((size as f64) * ratio).ceil() as i64;
-            target.max(1).min(size as i64)
-        };
-
-        let mut max_contracts = match req.arb_type {
-            ArbType::PolyOnly => target_from(poly_size_at_best, poly_ratio),
-            ArbType::KalshiOnly => target_from(kalshi_size_at_best, kalshi_ratio),
-            _ => {
-                let poly_target = target_from(poly_size_at_best, poly_ratio);
-                let kalshi_target = target_from(kalshi_size_at_best, kalshi_ratio);
-                poly_target.min(kalshi_target)
-            }
-        };
-
-        // =====================================================
-        // ADDED CODE TO CAP CONTRACTS FOR TESTING
-        // =====================================================
-
-        // Hard cap contracts per execution (live safety)
+        // Hard cap contracts per execution (live safety) — read first so target_from can use it
         let cap: i64 = std::env::var("MAX_CONTRACTS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(10);
 
+        let target_from = |size: u16, ratio: f64| -> i64 {
+            if size == 0 {
+                return 0;
+            }
+            if size == u16::MAX {
+                // Feed-level saturation: the real book depth exceeds u16::MAX (65535 contracts).
+                // We cannot compute a meaningful ratio target. Return cap directly so the
+                // MAX_CONTRACTS limit governs, rather than a bogus 13,000-contract "target".
+                return cap;
+            }
+            let target = ((size as f64) * ratio).ceil() as i64;
+            target.max(1).min(size as i64)
+        };
+
+        let poly_target = target_from(poly_size_at_best, poly_ratio);
+        let kalshi_target = target_from(kalshi_size_at_best, kalshi_ratio);
+
+        let mut max_contracts = match req.arb_type {
+            ArbType::PolyOnly => poly_target,
+            ArbType::KalshiOnly => kalshi_target,
+            _ => poly_target.min(kalshi_target),
+        };
+
+        // Minimum contracts floor (override conservative ratio sizing)
+        let min_contracts: i64 = std::env::var("MIN_CONTRACTS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(1);
+
+        if max_contracts < min_contracts {
+            // Use actual book size as ceiling for the floor (avoid buying more than exists).
+            // Note: if size == u16::MAX (saturated), book_limit = 65535 which is fine since
+            // min_contracts will always be much smaller.
+            let book_limit = match req.arb_type {
+                ArbType::PolyOnly => poly_size_at_best as i64,
+                ArbType::KalshiOnly => kalshi_size_at_best as i64,
+                _ => (poly_size_at_best as i64).min(kalshi_size_at_best as i64),
+            };
+            max_contracts = min_contracts.min(book_limit);
+        }
+
         if max_contracts > cap {
             max_contracts = cap;
         }
+
+        // Diagnostic: log sizing inputs (after all adjustments so ratio_contracts is the real value)
+        info!(
+            "[EXEC][SIZING] {} | poly_book={} kalshi_book={} | poly_target={} kalshi_target={} | contracts={}",
+            pair.description,
+            poly_size_at_best, kalshi_size_at_best,
+            poly_target, kalshi_target,
+            max_contracts
+        );
 
 
         // Safety: In test mode, cap position size at 10 contracts
@@ -360,6 +511,29 @@ impl ExecutionEngine {
                 latency_ns: self.clock.now_ns() - req.detected_ns,
                 error: Some("Insufficient liquidity"),
             });
+        }
+
+        // Auto-blacklist check: skip markets with too many consecutive failures
+        let auto_blacklist_enabled: bool = std::env::var("EXEC_AUTO_BLACKLIST_ENABLED")
+            .map(|v| v == "1" || v.to_lowercase() == "true")
+            .unwrap_or(true);
+        if auto_blacklist_enabled {
+            if let Some(remaining) = self.failure_tracker.lock().await.is_blacklisted(market_id) {
+                debug!(
+                    "[EXEC] Market {} blacklisted for {:.0}s more ({} consecutive failures)",
+                    pair.description,
+                    remaining.as_secs_f64(),
+                    self.failure_tracker.lock().await.failure_count(market_id),
+                );
+                self.release_in_flight(market_id);
+                return Ok(ExecutionResult {
+                    market_id,
+                    success: false,
+                    profit_cents: 0,
+                    latency_ns: self.clock.now_ns() - req.detected_ns,
+                    error: Some("Auto-blacklisted"),
+                });
+            }
         }
 
         // Circuit breaker check
@@ -471,6 +645,23 @@ impl ExecutionEngine {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.7);
+        let max_ws_age_ms: u64 = std::env::var("EXEC_MAX_WS_AGE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(500, 30_000))
+            .unwrap_or(5_000);
+        let min_depth_5c: u16 = std::env::var("EXEC_MIN_DEPTH_5C")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        let max_spread_cents: u16 = std::env::var("EXEC_MAX_SPREAD_CENTS")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        let failure_cooldown_secs: u64 = std::env::var("EXEC_FAILURE_COOLDOWN_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30);
 
         if matches!(req.arb_type, ArbType::PolyOnly) && !enable_poly_only {
             self.release_in_flight(market_id);
@@ -532,7 +723,6 @@ impl ExecutionEngine {
             let is_cross_platform = matches!(req.arb_type, ArbType::PolyYesKalshiNo | ArbType::KalshiYesPolyNo);
             let is_poly_first = !crate::config::is_kalshi_first_league(pair.league.as_ref());
             if enable_ws_age_filter {
-                let max_ws_age_ms: u64 = 10_000;
                 if ws_age_ms.is_none() || ws_age_ms.unwrap_or(u64::MAX) > max_ws_age_ms {
                     let log_detail = self.should_log_detail(market_id).await;
                     if log_detail {
@@ -612,6 +802,75 @@ impl ExecutionEngine {
                     latency_ns: latency_to_exec,
                     error: Some("FILLRATE_FILTER_KALSHI_RATIO"),
                 });
+            }
+            // Depth filter: skip trades where relevant book depth within 5c is too thin
+            if min_depth_5c > 0 {
+                let (poly_depth, kalshi_depth) = match req.arb_type {
+                    ArbType::PolyYesKalshiNo => (poly_yes_depth.depth_5c, kalshi_no_depth.depth_5c),
+                    ArbType::KalshiYesPolyNo => (poly_no_depth.depth_5c, kalshi_yes_depth.depth_5c),
+                    ArbType::PolyOnly => (poly_yes_depth.depth_5c, u16::MAX),
+                    ArbType::KalshiOnly => (u16::MAX, kalshi_yes_depth.depth_5c),
+                };
+                let min_depth = poly_depth.min(kalshi_depth);
+                if min_depth < min_depth_5c {
+                    let log_detail = self.should_log_detail(market_id).await;
+                    if log_detail {
+                        if order_debug {
+                            info!(
+                                "[EXEC][FILLRATE] Skip thin depth: min_depth_5c={} < {} (poly={}, kalshi={}, pair={}, type={:?})",
+                                min_depth, min_depth_5c, poly_depth, kalshi_depth, pair.description, req.arb_type
+                            );
+                        } else {
+                            info!(
+                                "[EXEC] Skip filter: {} reason=thin_depth depth={} min={}",
+                                pair.description, min_depth, min_depth_5c
+                            );
+                        }
+                    }
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: latency_to_exec,
+                        error: Some("FILLRATE_FILTER_THIN_DEPTH"),
+                    });
+                }
+            }
+
+            // Spread filter: skip trades where relevant bid-ask spread is too wide
+            if max_spread_cents > 0 {
+                let (poly_spread, kalshi_spread) = match req.arb_type {
+                    ArbType::PolyYesKalshiNo => (poly_yes_depth.spread, kalshi_no_depth.spread),
+                    ArbType::KalshiYesPolyNo => (poly_no_depth.spread, kalshi_yes_depth.spread),
+                    ArbType::PolyOnly => (poly_yes_depth.spread, 0),
+                    ArbType::KalshiOnly => (0, kalshi_yes_depth.spread),
+                };
+                let worst_spread = poly_spread.max(kalshi_spread);
+                if worst_spread > max_spread_cents {
+                    let log_detail = self.should_log_detail(market_id).await;
+                    if log_detail {
+                        if order_debug {
+                            info!(
+                                "[EXEC][FILLRATE] Skip wide spread: worst_spread={}c > max={}c (poly={}c, kalshi={}c, pair={}, type={:?})",
+                                worst_spread, max_spread_cents, poly_spread, kalshi_spread, pair.description, req.arb_type
+                            );
+                        } else {
+                            info!(
+                                "[EXEC] Skip filter: {} reason=wide_spread spread={} max={}",
+                                pair.description, worst_spread, max_spread_cents
+                            );
+                        }
+                    }
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: latency_to_exec,
+                        error: Some("FILLRATE_FILTER_WIDE_SPREAD"),
+                    });
+                }
             }
         }
         // FILLRATE_FILTER_EXPERIMENT_END
@@ -775,8 +1034,19 @@ if self.dry_run {
 
         let result = self.execute_both_legs_async(&req, &pair, max_contracts, &confirmed).await;
 
-        // Release in-flight after delay
-        self.release_in_flight_delayed(market_id);
+        // Release in-flight: use longer failure cooldown if hedge failed, normal delay otherwise
+        let hedge_failed = match &result {
+            Ok((yes_filled, no_filled, ..)) => {
+                let matched = (*yes_filled).min(*no_filled);
+                matched == 0 && (*yes_filled > 0 || *no_filled > 0) // one leg filled, other didn't
+            }
+            Err(_) => true,
+        };
+        if hedge_failed {
+            self.release_in_flight_failure(market_id, failure_cooldown_secs);
+        } else {
+            self.release_in_flight_delayed(market_id);
+        }
 
         match result {
             // Note: For same-platform arbs (PolyOnly/KalshiOnly), these are YES/NO fills, not platform fills
@@ -1120,6 +1390,24 @@ Type: {:?}",
                 final_record.outcome = outcome;
                 self.analytics.record(final_record);
 
+                // Auto-blacklist: track successes and failures
+                if success {
+                    self.failure_tracker.lock().await.record_success(market_id);
+                } else {
+                    let cooldown = self.failure_tracker.lock().await.record_failure(market_id);
+                    let fail_count = self.failure_tracker.lock().await.failure_count(market_id);
+                    if !cooldown.is_zero() {
+                        warn!(
+                            "[EXEC] Auto-blacklist: {} blacklisted for {:.0}s ({} consecutive failures)",
+                            pair.description, cooldown.as_secs_f64(), fail_count
+                        );
+                        discord_alert(
+                            &format!("Auto-blacklist: {} blacklisted for {:.0}s ({} failures)",
+                                pair.description, cooldown.as_secs_f64(), fail_count),
+                        ).await;
+                    }
+                }
+
                 Ok(ExecutionResult {
                     market_id,
                     success,
@@ -1133,6 +1421,18 @@ Type: {:?}",
                 let mut final_record = preflight_record.clone();
                 final_record.outcome = TradeOutcome::OrderFailed;
                 self.analytics.record(final_record);
+
+                // Auto-blacklist: record error as failure
+                {
+                    let cooldown = self.failure_tracker.lock().await.record_failure(market_id);
+                    if !cooldown.is_zero() {
+                        let fail_count = self.failure_tracker.lock().await.failure_count(market_id);
+                        warn!(
+                            "[EXEC] Auto-blacklist: {} blacklisted for {:.0}s ({} failures, error)",
+                            pair.description, cooldown.as_secs_f64(), fail_count
+                        );
+                    }
+                }
 
                 self.circuit_breaker.record_error().await;
                 Ok(ExecutionResult {
@@ -1392,6 +1692,21 @@ ArbType::PolyYesKalshiNo => {
             ));
         }
 
+        // PRE-CHECK: Re-read Poly book depth before committing Kalshi capital.
+        // The confirmation snapshot may be stale by the time we execute.
+        {
+            let market_state = &self.state.markets[req.market_id as usize];
+            let (_poly_yes_ask, _poly_no_ask, poly_yes_size, _poly_no_size) = market_state.poly.load();
+            let live_poly_size = poly_yes_size as i64;
+            if live_poly_size < contracts {
+                warn!(
+                    "[EXEC][KALSHI-FIRST] ❌ Poly YES book too thin: live_size={} < contracts={} → aborting before Kalshi",
+                    live_poly_size, contracts
+                );
+                return Err(anyhow!("kalshi_first_poly_book_thin"));
+            }
+        }
+
         let kalshi_dry_run = std::env::var("KALSHI_DRY_RUN")
             .map(|v| v == "1" || v.to_lowercase() == "true")
             .unwrap_or(false);
@@ -1433,10 +1748,7 @@ ArbType::PolyYesKalshiNo => {
             return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
 
-        let min_profit: i16 = std::env::var("MIN_PROFIT_CENTS")
-            .ok()
-            .and_then(|v| v.parse::<i16>().ok())
-            .unwrap_or(3);
+        let min_profit: i16 = min_profit_for_league(&pair.league);
 
         let kalshi_cost_per_contract = (kalshi_cost + kalshi_filled - 1) / kalshi_filled;
         let poly_price_to_use = (100 - min_profit as i64 - kalshi_cost_per_contract).clamp(1, 99) as u16;
@@ -1447,7 +1759,30 @@ ArbType::PolyYesKalshiNo => {
                 "[EXEC][UCL] Poly min notional failed after Kalshi fill: notional=${:.4} < $1.00 (price={}c qty={})",
                 poly_notional, poly_price_to_use, kalshi_filled
             );
-            return Ok((0, kalshi_filled, 0, kalshi_cost, String::new(), kalshi_order_id, 0.0, kalshi_filled as f64));
+            // Immediately buy back on Kalshi instead of leaving naked position
+            warn!(
+                "[EXEC][KALSHI-FIRST] ⚠️ Immediate buy-back: {} contracts (sell was @{}c)",
+                kalshi_filled, confirmed.kalshi_sell_limit
+            );
+            let buyback_limit = (kalshi_cost_per_contract + 5).clamp(1, 99);
+            match self.kalshi.buy_ioc(
+                &pair.kalshi_market_ticker,
+                confirmed.kalshi_sell_side,
+                buyback_limit,
+                kalshi_filled,
+            ).await {
+                Ok(resp) => {
+                    let bb_filled = resp.order.filled_count();
+                    let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
+                    let pnl = kalshi_cost - bb_cost;
+                    info!(
+                        "[EXEC][KALSHI-FIRST] Buy-back result: filled={}/{} cost={}c (P&L: {}c)",
+                        bb_filled, kalshi_filled, bb_cost, pnl
+                    );
+                }
+                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+            }
+            return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
 
         info!(
@@ -1509,7 +1844,45 @@ ArbType::PolyYesKalshiNo => {
         };
 
         if poly_filled <= 0 {
-            return Ok((0, kalshi_filled, 0, kalshi_cost, poly_order_id, kalshi_order_id, 0.0, kalshi_filled as f64));
+            // Poly hedge failed — immediately buy back on Kalshi at a tight price
+            // instead of deferring to auto_close_background which escalates to 99c.
+            warn!(
+                "[EXEC][KALSHI-FIRST] ⚠️ Poly hedge failed (0 filled). Immediate Kalshi buy-back: {} contracts @{}c (sell was @{}c cost={}c)",
+                kalshi_filled, kalshi_cost_per_contract, confirmed.kalshi_sell_limit, kalshi_cost
+            );
+            let buyback_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(5);
+            let buyback_limit = (kalshi_cost_per_contract + buyback_max_slippage).clamp(1, 99);
+            match self.kalshi.buy_ioc(
+                &pair.kalshi_market_ticker,
+                confirmed.kalshi_sell_side,
+                buyback_limit,
+                kalshi_filled,
+            ).await {
+                Ok(resp) => {
+                    let bb_filled = resp.order.filled_count();
+                    let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
+                    let pnl = kalshi_cost - bb_cost;
+                    let unfilled = kalshi_filled - bb_filled;
+                    if bb_filled > 0 {
+                        info!(
+                            "[EXEC][KALSHI-FIRST] ✅ Buy-back: {}/{} filled @limit={}c cost={}c (P&L: {}c)",
+                            bb_filled, kalshi_filled, buyback_limit, bb_cost, pnl
+                        );
+                    }
+                    if unfilled > 0 {
+                        warn!(
+                            "[EXEC][KALSHI-FIRST] ⚠️ Buy-back partial: {} contracts still naked (limit={}c was too tight)",
+                            unfilled, buyback_limit
+                        );
+                    }
+                }
+                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+            }
+            // Return (0, 0) so auto_close_background doesn't try to close again
+            return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
 
         let (poly_filled, poly_cost, poly_filled_exact) = self
@@ -1645,10 +2018,7 @@ ArbType::PolyYesKalshiNo => {
     let poly_price_to_use = confirmed.poly_max_price_cents.clamp(1, 99) as u16;
     let slippage_buffer = (poly_price_to_use as i64) - confirmed.poly_exec_price_cents;
 
-    let min_profit: i16 = std::env::var("MIN_PROFIT_CENTS")
-        .ok()
-        .and_then(|v| v.parse::<i16>().ok())
-        .unwrap_or(3);
+    let min_profit: i16 = min_profit_for_league(&pair.league);
 
     if order_debug_enabled() {
         info!(
@@ -1663,6 +2033,46 @@ ArbType::PolyYesKalshiNo => {
     }
 
     let _k_limit = confirmed.kalshi_sell_limit;
+
+    // Pre-execution REST verification for YES path
+    let rest_verify_enabled = std::env::var("EXEC_REST_VERIFY_KALSHI")
+        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .unwrap_or(true);
+
+    if rest_verify_enabled {
+        match self.kalshi.get_orderbook_bids(&pair.kalshi_market_ticker).await {
+            Ok((rest_yes_bid, rest_no_bid)) => {
+                let rest_bid = match confirmed.kalshi_sell_side {
+                    "yes" => rest_yes_bid,
+                    "no"  => rest_no_bid,
+                    _     => 0,
+                };
+                let ws_bid = confirmed.kalshi_best_bid;
+                let drift = (ws_bid - rest_bid).abs();
+
+                if rest_bid > 0 && rest_bid < confirmed.kalshi_sell_limit {
+                    warn!(
+                        "[EXEC] REST verify ABORT: Kalshi {} REST bid={}c < required={}c (WS had {}c, drift={}c) — WS was stale!",
+                        confirmed.kalshi_sell_side, rest_bid, confirmed.kalshi_sell_limit, ws_bid, drift
+                    );
+                    return Ok((0, 0, 0, 0, String::new(), String::new(), 0.0, 0.0));
+                } else if drift > 3 {
+                    warn!(
+                        "[EXEC] REST verify WARNING: Kalshi {} bid drift={}c (REST={}c vs WS={}c) — proceeding but WS may be lagging",
+                        confirmed.kalshi_sell_side, drift, rest_bid, ws_bid
+                    );
+                } else if order_debug_enabled() {
+                    info!(
+                        "[EXEC] REST verify OK: Kalshi {} REST={}c WS={}c (drift={}c)",
+                        confirmed.kalshi_sell_side, rest_bid, ws_bid, drift
+                    );
+                }
+            }
+            Err(e) => {
+                warn!("[EXEC] REST verify skipped (error: {})", e);
+            }
+        }
+    }
 
     // Check if Poly dry run is enabled
     let poly_dry_run = std::env::var("POLY_DRY_RUN")
@@ -1679,7 +2089,7 @@ ArbType::PolyYesKalshiNo => {
         let simulated_cost = (poly_price_to_use as i64) * contracts;
         (contracts, simulated_cost, format!("DRY_RUN_YES_{}", contracts), contracts as f64)
     } else {
-        match self.poly_async.buy_fak(
+        match self.poly_async.buy_fok(
             &pair.poly_yes_token,
             cents_to_price(poly_price_to_use),
             contracts as f64,
@@ -1801,24 +2211,72 @@ ArbType::PolyYesKalshiNo => {
         );
     }
 
+    // Fix B: Re-read live Kalshi bid at hedge time — Kalshi may have moved during Poly's
+    // fill polling window (3–8s). If the bid has dropped below our required limit, abort
+    // the hedge now and fall through to the Poly unwind instead of placing a losing order.
+    let live_kalshi_bid = {
+        let market_state = &self.state.markets[req.market_id as usize];
+        let (live_yes_bid, live_no_bid) = market_state.kalshi.load_bids();
+        match confirmed.kalshi_sell_side {
+            "yes" => live_yes_bid as i64,
+            "no"  => live_no_bid  as i64,
+            _     => confirmed.kalshi_best_bid,
+        }
+    };
+    // Hedge retry: allow retrying at a worse price (small loss) to avoid costly unwind
+    let hedge_retry_enabled: bool = std::env::var("EXEC_HEDGE_RETRY_ENABLED")
+        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .unwrap_or(true);
+    let hedge_retry_min_profit: i64 = std::env::var("EXEC_HEDGE_RETRY_MIN_PROFIT")
+        .ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-2); // allow up to 2c loss per contract
+
+    // Retry limit = break-even limit relaxed by hedge_retry_min_profit (negative = allow loss)
+    let hedge_retry_limit = (kalshi_dynamic_limit + hedge_retry_min_profit).clamp(1, 99);
+
+    let (hedge_aborted, hedge_limit_to_use) = if live_kalshi_bid >= kalshi_dynamic_limit {
+        // Original limit is fine — bid still at or above break-even
+        if order_debug_enabled() {
+            info!(
+                "[EXEC] Kalshi live bid OK: live={}¢ >= required={}¢ (detection={}¢)",
+                live_kalshi_bid, kalshi_dynamic_limit, confirmed.kalshi_best_bid
+            );
+        }
+        (false, kalshi_dynamic_limit)
+    } else if hedge_retry_enabled && live_kalshi_bid >= hedge_retry_limit {
+        // Bid dropped below break-even but still above retry limit — retry at worse price
+        warn!(
+            "[EXEC] ⚠️ Kalshi bid below break-even but within retry range: live={}¢, break_even={}¢, retry_limit={}¢ → retrying hedge at {}¢",
+            live_kalshi_bid, kalshi_dynamic_limit, hedge_retry_limit, live_kalshi_bid
+        );
+        (false, live_kalshi_bid)
+    } else {
+        warn!(
+            "[EXEC] ❌ Kalshi bid moved since detection: live={}¢ < retry_limit={}¢ (break_even={}¢, detection={}¢) → skipping hedge, unwinding Poly YES",
+            live_kalshi_bid, hedge_retry_limit, kalshi_dynamic_limit, confirmed.kalshi_best_bid
+        );
+        (true, kalshi_dynamic_limit)
+    };
+
     // Check if Kalshi dry run is enabled
     let kalshi_dry_run = std::env::var("KALSHI_DRY_RUN")
         .map(|v| v == "1" || v.to_lowercase() == "true")
         .unwrap_or(false);
 
-    let (kalshi_filled, kalshi_cost, kalshi_order_id) = if kalshi_dry_run {
+    let (kalshi_filled, kalshi_cost, kalshi_order_id) = if hedge_aborted {
+        (0_i64, 0_i64, String::new())
+    } else if kalshi_dry_run {
         info!(
             "[EXEC][KALSHI] 🏃 DRY RUN - would SELL {} @{}¢ x{} (ticker={})",
-            confirmed.kalshi_sell_side, kalshi_dynamic_limit, hedge_qty, pair.kalshi_market_ticker
+            confirmed.kalshi_sell_side, hedge_limit_to_use, hedge_qty, pair.kalshi_market_ticker
         );
         // Simulate full fill for dry run
-        let simulated_cost = (100 - kalshi_dynamic_limit) * hedge_qty;
+        let simulated_cost = (100 - hedge_limit_to_use) * hedge_qty;
         (hedge_qty, simulated_cost, format!("DRY_RUN_{}", hedge_qty))
     } else {
         match self.kalshi.sell_ioc(
             &pair.kalshi_market_ticker,
             confirmed.kalshi_sell_side,
-            kalshi_dynamic_limit,
+            hedge_limit_to_use,
             hedge_qty,
         ).await {
             Ok(resp) => {
@@ -1843,7 +2301,9 @@ ArbType::PolyYesKalshiNo => {
     // === SIMPLE RECOVERY: If Kalshi hedge failed, sell on Poly until sold ===
     if poly_filled > 0 && kalshi_filled == 0 {
         // Wait briefly for Polymarket shares to settle
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let settle_wait_secs: u64 = std::env::var("EXEC_SETTLE_WAIT_SECS")
+            .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2);
+        tokio::time::sleep(Duration::from_secs(settle_wait_secs)).await;
 
         // Reconcile fills before auto-sell so we don't try to sell more than we own.
     let fill_for_reconcile = poly_fill_for_reconcile.clone();
@@ -1861,9 +2321,16 @@ ArbType::PolyYesKalshiNo => {
             0
         };
 
+        // Check if position moved favorably before panic-selling
+        let pre_unwind_bid = self.poly_async.get_best_bid_price(&pair.poly_yes_token).await
+            .map(|b| ((b * 100.0).round() as i64).clamp(1, 99))
+            .unwrap_or(0);
+        let favorable = pre_unwind_bid > 0 && pre_unwind_bid >= poly_avg_price;
+
         warn!(
-            "[EXEC] Kalshi hedge FAILED - selling {} Poly YES contracts until closed (entry: {}c avg)",
-            sell_qty_exact, poly_avg_price
+            "[EXEC] Kalshi hedge FAILED - selling {} Poly YES contracts (entry: {}c, live_bid: {}c, {})",
+            sell_qty_exact, poly_avg_price, pre_unwind_bid,
+            if favorable { "FAVORABLE - selling at profit/break-even" } else { "ADVERSE - selling at loss" }
         );
         if !order_debug_enabled() {
             info!(
@@ -1885,22 +2352,26 @@ ArbType::PolyYesKalshiNo => {
             .min(3600);
         let sell_start = Instant::now();
 
-        // Price protection: don't sell below this % of entry (default 50% = max 50% loss)
-        let floor_pct: f64 = std::env::var("EXEC_SELL_FLOOR_PCT")
+        // Price protection with escalation: floor drops over time to ensure position closes
+        let initial_floor_pct: f64 = std::env::var("EXEC_SELL_FLOOR_PCT")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(0.50)
             .clamp(0.10, 0.99);
-        let floor_price_cents: i64 = if poly_avg_price > 0 {
-            ((poly_avg_price as f64) * floor_pct).round() as i64
-        } else {
-            1
-        }.max(1);
+        // Escalation thresholds (seconds)
+        let escalate_1_secs: u64 = std::env::var("EXEC_ESCALATE_1_SECS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let escalate_2_secs: u64 = std::env::var("EXEC_ESCALATE_2_SECS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(120);
 
         if order_debug_enabled() {
+            let initial_floor = if poly_avg_price > 0 {
+                ((poly_avg_price as f64) * initial_floor_pct).round() as i64
+            } else { 1 }.max(1);
             info!(
-                "[EXEC] Sell loop: entry={}c floor={}c ({}%) timeout={}s",
-                poly_avg_price, floor_price_cents, (floor_pct * 100.0) as i32, sell_timeout_secs
+                "[EXEC] Sell loop: entry={}c floor={}c ({}%) timeout={}s escalate@{}s/{}s",
+                poly_avg_price, initial_floor, (initial_floor_pct * 100.0) as i32,
+                sell_timeout_secs, escalate_1_secs, escalate_2_secs
             );
         }
 
@@ -1914,9 +2385,28 @@ ArbType::PolyYesKalshiNo => {
             }
             attempt += 1;
 
-            // Log progress periodically
+            let elapsed_secs = sell_start.elapsed().as_secs();
+
+            // Escalating floor: starts at initial_floor_pct, drops to 30% after escalate_2, then 10% near timeout
+            let floor_pct = if elapsed_secs >= escalate_2_secs {
+                // Phase 3: aggressive — accept up to 70% loss
+                0.30_f64.min(initial_floor_pct)
+            } else if elapsed_secs >= escalate_1_secs {
+                // Phase 2: moderate — widen floor to 40% of entry
+                0.40_f64.min(initial_floor_pct)
+            } else {
+                initial_floor_pct
+            };
+            let floor_price_cents: i64 = if poly_avg_price > 0 {
+                ((poly_avg_price as f64) * floor_pct).round() as i64
+            } else {
+                1
+            }.max(1);
+
+            // Log escalation transitions
             if order_debug_enabled() && attempt % 10 == 0 {
-                info!("[EXEC] Sell attempt {} - {:.4} contracts remaining...", attempt, remaining);
+                info!("[EXEC] Sell attempt {} - {:.4} remaining, floor={}c ({}%), elapsed={}s",
+                    attempt, remaining, floor_price_cents, (floor_pct * 100.0) as i32, elapsed_secs);
             }
 
             // Backoff: 500ms for first 20 attempts, then 1s, then 2s
@@ -1933,7 +2423,7 @@ ArbType::PolyYesKalshiNo => {
             };
             let price_cents = ((current_bid_price * 100.0).round() as i64).clamp(1, 99);
 
-            // Price protection: don't dump at massive loss
+            // Price protection: don't dump at massive loss (but floor escalates)
             if price_cents < floor_price_cents {
                 if order_debug_enabled() && attempt % 20 == 0 {
                     info!(
@@ -2044,14 +2534,17 @@ Remaining: {:.4} contracts still open",
             );
             discord_alert(&msg).await;
 
+            // Partial close: return only the remaining unsold contracts so the
+            // excess-close logic doesn't try to re-sell already-sold contracts.
+            let remaining_int = remaining.ceil() as i64;
             return Ok((
-                recon_filled,
+                remaining_int,
                 0,
-                recon_cost,
                 total_revenue,
+                0,
                 poly_order_id,
                 final_order_id,
-                sell_qty_exact,
+                remaining,
                 0.0,
             ));
         }
@@ -2086,14 +2579,16 @@ P&L: {}{}c",
         );
         discord_alert(&msg).await;
 
+        // Position fully closed by sell loop — return 0 for both legs so the
+        // excess-close logic doesn't try to sell contracts that no longer exist.
         return Ok((
-            recon_filled,
             0,
-            recon_cost,
+            0,
+            0,
             total_revenue,
             poly_order_id,
             final_order_id,
-            sell_qty_exact,
+            0.0,
             0.0,
         ));
     }
@@ -2278,6 +2773,20 @@ ArbType::KalshiYesPolyNo => {
             ));
         }
 
+        // PRE-CHECK: Re-read Poly book depth before committing Kalshi capital.
+        {
+            let market_state = &self.state.markets[req.market_id as usize];
+            let (_poly_yes_ask, _poly_no_ask, _poly_yes_size, poly_no_size) = market_state.poly.load();
+            let live_poly_size = poly_no_size as i64;
+            if live_poly_size < contracts {
+                warn!(
+                    "[EXEC][KALSHI-FIRST] ❌ Poly NO book too thin: live_size={} < contracts={} → aborting before Kalshi",
+                    live_poly_size, contracts
+                );
+                return Err(anyhow!("kalshi_first_poly_book_thin"));
+            }
+        }
+
         let kalshi_dry_run = std::env::var("KALSHI_DRY_RUN")
             .map(|v| v == "1" || v.to_lowercase() == "true")
             .unwrap_or(false);
@@ -2319,10 +2828,7 @@ ArbType::KalshiYesPolyNo => {
             return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
 
-        let min_profit: i16 = std::env::var("MIN_PROFIT_CENTS")
-            .ok()
-            .and_then(|v| v.parse::<i16>().ok())
-            .unwrap_or(3);
+        let min_profit: i16 = min_profit_for_league(&pair.league);
 
         let kalshi_cost_per_contract = (kalshi_cost + kalshi_filled - 1) / kalshi_filled;
         let poly_price_to_use = (100 - min_profit as i64 - kalshi_cost_per_contract).clamp(1, 99) as u16;
@@ -2333,16 +2839,30 @@ ArbType::KalshiYesPolyNo => {
                 "[EXEC][UCL] Poly min notional failed after Kalshi fill: notional=${:.4} < $1.00 (price={}c qty={})",
                 poly_notional, poly_price_to_use, kalshi_filled
             );
-            return Ok((
+            // Immediately buy back on Kalshi instead of leaving naked position
+            warn!(
+                "[EXEC][KALSHI-FIRST] ⚠️ Immediate buy-back: {} contracts (sell was @{}c)",
+                kalshi_filled, confirmed.kalshi_sell_limit
+            );
+            let buyback_limit = (kalshi_cost_per_contract + 5).clamp(1, 99);
+            match self.kalshi.buy_ioc(
+                &pair.kalshi_market_ticker,
+                confirmed.kalshi_sell_side,
+                buyback_limit,
                 kalshi_filled,
-                0,
-                kalshi_cost,
-                0,
-                kalshi_order_id,
-                String::new(),
-                kalshi_filled as f64,
-                0.0,
-            ));
+            ).await {
+                Ok(resp) => {
+                    let bb_filled = resp.order.filled_count();
+                    let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
+                    let pnl = kalshi_cost - bb_cost;
+                    info!(
+                        "[EXEC][KALSHI-FIRST] Buy-back result: filled={}/{} cost={}c (P&L: {}c)",
+                        bb_filled, kalshi_filled, bb_cost, pnl
+                    );
+                }
+                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+            }
+            return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
 
         info!(
@@ -2404,16 +2924,44 @@ ArbType::KalshiYesPolyNo => {
         };
 
         if poly_filled <= 0 {
-            return Ok((
+            // Poly hedge failed — immediately buy back on Kalshi at a tight price
+            warn!(
+                "[EXEC][KALSHI-FIRST] ⚠️ Poly hedge failed (0 filled). Immediate Kalshi buy-back: {} contracts @{}c (sell was @{}c cost={}c)",
+                kalshi_filled, kalshi_cost_per_contract, confirmed.kalshi_sell_limit, kalshi_cost
+            );
+            let buyback_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(5);
+            let buyback_limit = (kalshi_cost_per_contract + buyback_max_slippage).clamp(1, 99);
+            match self.kalshi.buy_ioc(
+                &pair.kalshi_market_ticker,
+                confirmed.kalshi_sell_side,
+                buyback_limit,
                 kalshi_filled,
-                0,
-                kalshi_cost,
-                0,
-                kalshi_order_id,
-                poly_order_id,
-                kalshi_filled as f64,
-                0.0,
-            ));
+            ).await {
+                Ok(resp) => {
+                    let bb_filled = resp.order.filled_count();
+                    let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
+                    let pnl = kalshi_cost - bb_cost;
+                    let unfilled = kalshi_filled - bb_filled;
+                    if bb_filled > 0 {
+                        info!(
+                            "[EXEC][KALSHI-FIRST] ✅ Buy-back: {}/{} filled @limit={}c cost={}c (P&L: {}c)",
+                            bb_filled, kalshi_filled, buyback_limit, bb_cost, pnl
+                        );
+                    }
+                    if unfilled > 0 {
+                        warn!(
+                            "[EXEC][KALSHI-FIRST] ⚠️ Buy-back partial: {} contracts still naked (limit={}c was too tight)",
+                            unfilled, buyback_limit
+                        );
+                    }
+                }
+                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+            }
+            // Return (0, 0) so auto_close_background doesn't try to close again
+            return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
 
         let (poly_filled, poly_cost, poly_filled_exact) = self
@@ -2549,10 +3097,7 @@ ArbType::KalshiYesPolyNo => {
     let poly_price_to_use = confirmed.poly_max_price_cents.clamp(1, 99) as u16;
     let slippage_buffer = (poly_price_to_use as i64) - confirmed.poly_exec_price_cents;
 
-    let min_profit: i16 = std::env::var("MIN_PROFIT_CENTS")
-        .ok()
-        .and_then(|v| v.parse::<i16>().ok())
-        .unwrap_or(3);
+    let min_profit: i16 = min_profit_for_league(&pair.league);
 
     if order_debug_enabled() {
         info!(
@@ -2567,6 +3112,49 @@ ArbType::KalshiYesPolyNo => {
     }
 
     let _k_limit = confirmed.kalshi_sell_limit;
+
+    // Pre-execution REST verification: check Kalshi bid via REST API before committing Poly capital.
+    // The WS feed can deliver stale bids (especially on thin European soccer markets).
+    // This adds ~50-100ms latency but prevents committing to trades based on phantom bids.
+    let rest_verify_enabled = std::env::var("EXEC_REST_VERIFY_KALSHI")
+        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .unwrap_or(true);
+
+    if rest_verify_enabled {
+        match self.kalshi.get_orderbook_bids(&pair.kalshi_market_ticker).await {
+            Ok((rest_yes_bid, rest_no_bid)) => {
+                let rest_bid = match confirmed.kalshi_sell_side {
+                    "yes" => rest_yes_bid,
+                    "no"  => rest_no_bid,
+                    _     => 0,
+                };
+                let ws_bid = confirmed.kalshi_best_bid;
+                let drift = (ws_bid - rest_bid).abs();
+
+                if rest_bid > 0 && rest_bid < confirmed.kalshi_sell_limit {
+                    warn!(
+                        "[EXEC] REST verify ABORT: Kalshi {} REST bid={}c < required={}c (WS had {}c, drift={}c) — WS was stale!",
+                        confirmed.kalshi_sell_side, rest_bid, confirmed.kalshi_sell_limit, ws_bid, drift
+                    );
+                    return Ok((0, 0, 0, 0, String::new(), String::new(), 0.0, 0.0));
+                } else if drift > 3 {
+                    warn!(
+                        "[EXEC] REST verify WARNING: Kalshi {} bid drift={}c (REST={}c vs WS={}c) — proceeding but WS may be lagging",
+                        confirmed.kalshi_sell_side, drift, rest_bid, ws_bid
+                    );
+                } else if order_debug_enabled() {
+                    info!(
+                        "[EXEC] REST verify OK: Kalshi {} REST={}c WS={}c (drift={}c)",
+                        confirmed.kalshi_sell_side, rest_bid, ws_bid, drift
+                    );
+                }
+            }
+            Err(e) => {
+                // REST failed — proceed with WS data (don't block trading on REST outage)
+                warn!("[EXEC] REST verify skipped (error: {})", e);
+            }
+        }
+    }
 
     // Check if Poly dry run is enabled
     let poly_dry_run = std::env::var("POLY_DRY_RUN")
@@ -2583,7 +3171,7 @@ ArbType::KalshiYesPolyNo => {
         let simulated_cost = (poly_price_to_use as i64) * contracts;
         (contracts, simulated_cost, format!("DRY_RUN_NO_{}", contracts), contracts as f64)
     } else {
-        match self.poly_async.buy_fak(
+        match self.poly_async.buy_fok(
             &pair.poly_no_token,
             cents_to_price(poly_price_to_use),
             contracts as f64,
@@ -2705,24 +3293,69 @@ ArbType::KalshiYesPolyNo => {
         );
     }
 
+    // Fix B: Re-read live Kalshi bid at hedge time — Kalshi may have moved during Poly's
+    // fill polling window (3–8s). If the bid has dropped below our required limit, abort
+    // the hedge now and fall through to the Poly unwind instead of placing a losing order.
+    let live_kalshi_bid = {
+        let market_state = &self.state.markets[req.market_id as usize];
+        let (live_yes_bid, live_no_bid) = market_state.kalshi.load_bids();
+        match confirmed.kalshi_sell_side {
+            "yes" => live_yes_bid as i64,
+            "no"  => live_no_bid  as i64,
+            _     => confirmed.kalshi_best_bid,
+        }
+    };
+    // Hedge retry: allow retrying at a worse price (small loss) to avoid costly unwind
+    let hedge_retry_enabled: bool = std::env::var("EXEC_HEDGE_RETRY_ENABLED")
+        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .unwrap_or(true);
+    let hedge_retry_min_profit: i64 = std::env::var("EXEC_HEDGE_RETRY_MIN_PROFIT")
+        .ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-2);
+
+    let hedge_retry_limit = (kalshi_dynamic_limit + hedge_retry_min_profit).clamp(1, 99);
+
+    let (hedge_aborted, hedge_limit_to_use) = if live_kalshi_bid >= kalshi_dynamic_limit {
+        if order_debug_enabled() {
+            info!(
+                "[EXEC] Kalshi live bid OK: live={}¢ >= required={}¢ (detection={}¢)",
+                live_kalshi_bid, kalshi_dynamic_limit, confirmed.kalshi_best_bid
+            );
+        }
+        (false, kalshi_dynamic_limit)
+    } else if hedge_retry_enabled && live_kalshi_bid >= hedge_retry_limit {
+        warn!(
+            "[EXEC] ⚠️ Kalshi bid below break-even but within retry range: live={}¢, break_even={}¢, retry_limit={}¢ → retrying hedge at {}¢",
+            live_kalshi_bid, kalshi_dynamic_limit, hedge_retry_limit, live_kalshi_bid
+        );
+        (false, live_kalshi_bid)
+    } else {
+        warn!(
+            "[EXEC] ❌ Kalshi bid moved since detection: live={}¢ < retry_limit={}¢ (break_even={}¢, detection={}¢) → skipping hedge, unwinding Poly NO",
+            live_kalshi_bid, hedge_retry_limit, kalshi_dynamic_limit, confirmed.kalshi_best_bid
+        );
+        (true, kalshi_dynamic_limit)
+    };
+
     // Check if Kalshi dry run is enabled
     let kalshi_dry_run = std::env::var("KALSHI_DRY_RUN")
         .map(|v| v == "1" || v.to_lowercase() == "true")
         .unwrap_or(false);
 
-    let (kalshi_filled, kalshi_cost, kalshi_order_id) = if kalshi_dry_run {
+    let (kalshi_filled, kalshi_cost, kalshi_order_id) = if hedge_aborted {
+        (0_i64, 0_i64, String::new())
+    } else if kalshi_dry_run {
         info!(
             "[EXEC][KALSHI] 🏃 DRY RUN - would SELL {} @{}¢ x{} (ticker={})",
-            confirmed.kalshi_sell_side, kalshi_dynamic_limit, hedge_qty, pair.kalshi_market_ticker
+            confirmed.kalshi_sell_side, hedge_limit_to_use, hedge_qty, pair.kalshi_market_ticker
         );
         // Simulate full fill for dry run
-        let simulated_cost = (100 - kalshi_dynamic_limit) * hedge_qty;
+        let simulated_cost = (100 - hedge_limit_to_use) * hedge_qty;
         (hedge_qty, simulated_cost, format!("DRY_RUN_{}", hedge_qty))
     } else {
         match self.kalshi.sell_ioc(
             &pair.kalshi_market_ticker,
             confirmed.kalshi_sell_side,
-            kalshi_dynamic_limit,
+            hedge_limit_to_use,
             hedge_qty,
         ).await {
             Ok(resp) => {
@@ -2747,7 +3380,9 @@ ArbType::KalshiYesPolyNo => {
     // === SIMPLE RECOVERY: If Kalshi hedge failed, sell on Poly until sold ===
     if poly_filled > 0 && kalshi_filled == 0 {
         // Wait briefly for Polymarket shares to settle
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let settle_wait_secs: u64 = std::env::var("EXEC_SETTLE_WAIT_SECS")
+            .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2);
+        tokio::time::sleep(Duration::from_secs(settle_wait_secs)).await;
 
         // Reconcile fills before auto-sell so we don't try to sell more than we own.
     let fill_for_reconcile = poly_fill_for_reconcile.clone();
@@ -2765,9 +3400,16 @@ ArbType::KalshiYesPolyNo => {
             0
         };
 
+        // Check if position moved favorably before panic-selling
+        let pre_unwind_bid = self.poly_async.get_best_bid_price(&pair.poly_no_token).await
+            .map(|b| ((b * 100.0).round() as i64).clamp(1, 99))
+            .unwrap_or(0);
+        let favorable = pre_unwind_bid > 0 && pre_unwind_bid >= poly_avg_price;
+
         warn!(
-            "[EXEC] Kalshi hedge FAILED - selling {} Poly NO contracts until closed (entry: {}c avg)",
-            sell_qty_exact, poly_avg_price
+            "[EXEC] Kalshi hedge FAILED - selling {} Poly NO contracts (entry: {}c, live_bid: {}c, {})",
+            sell_qty_exact, poly_avg_price, pre_unwind_bid,
+            if favorable { "FAVORABLE - selling at profit/break-even" } else { "ADVERSE - selling at loss" }
         );
         if !order_debug_enabled() {
             info!(
@@ -2789,11 +3431,12 @@ ArbType::KalshiYesPolyNo => {
             .min(3600);
         let sell_start = Instant::now();
 
-        let mut price_cents: i64 = if poly_avg_price > 0 {
-            ((poly_avg_price as f64) * 0.9).round() as i64
-        } else {
-            0
-        };
+        // Escalation thresholds for sell loop
+        let escalate_1_secs: u64 = std::env::var("EXEC_ESCALATE_1_SECS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let escalate_2_secs: u64 = std::env::var("EXEC_ESCALATE_2_SECS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+
         while remaining > 0.0001 {
             if sell_start.elapsed() >= Duration::from_secs(sell_timeout_secs) {
                 warn!(
@@ -2803,29 +3446,54 @@ ArbType::KalshiYesPolyNo => {
                 break;
             }
             attempt += 1;
+            let elapsed_secs = sell_start.elapsed().as_secs();
 
-            // Log progress periodically
+            // Log progress with escalation phase
             if order_debug_enabled() && attempt % 10 == 0 {
-                info!("[EXEC] Sell attempt {} - {:.4} contracts remaining...", attempt, remaining);
+                let phase = if elapsed_secs >= escalate_2_secs { "AGGRESSIVE" }
+                    else if elapsed_secs >= escalate_1_secs { "MODERATE" }
+                    else { "NORMAL" };
+                info!("[EXEC] Sell attempt {} - {:.4} remaining, elapsed={}s [{}]",
+                    attempt, remaining, elapsed_secs, phase);
             }
 
             // Backoff: 500ms for first 20 attempts, then 1s, then 2s
             let wait_ms = if attempt <= 20 { 500 } else if attempt <= 50 { 1000 } else { 2000 };
 
-            if price_cents <= 0 {
-                let current_bid_price = match self.poly_async.get_best_bid_price(&pair.poly_no_token).await {
-                    Ok(bid) => bid,
-                    Err(e) => {
-                        warn!("[EXEC] Failed to get best bid on attempt {}: {}", attempt, e);
+            // Escalating floor: protects against dumping into a crash, but never caps upside
+            let floor_pct = if elapsed_secs >= escalate_2_secs {
+                0.70 // Phase 3: accept up to 30% loss
+            } else if elapsed_secs >= escalate_1_secs {
+                0.80 // Phase 2: accept up to 20% loss
+            } else {
+                0.90 // Phase 1: normal 10% discount
+            };
+            let floor_cents: i64 = if poly_avg_price > 0 {
+                ((poly_avg_price as f64) * floor_pct).round().max(1.0) as i64
+            } else { 1 };
+
+            // Always sell at the live bid — position may have moved in our favor
+            let price_cents: i64 = match self.poly_async.get_best_bid_price(&pair.poly_no_token).await {
+                Ok(bid) => {
+                    let bid_cents = ((bid * 100.0).round() as i64).clamp(1, 99);
+                    if bid_cents < floor_cents {
+                        if order_debug_enabled() && attempt % 20 == 0 {
+                            info!(
+                                "[EXEC] NO sell: bid {}c below floor {}c - waiting (attempt {})...",
+                                bid_cents, floor_cents, attempt
+                            );
+                        }
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         continue;
                     }
-                };
-                price_cents = (current_bid_price * 100.0).round() as i64;
-                price_cents = price_cents.clamp(1, 99);
-            } else {
-                price_cents = price_cents.clamp(1, 99);
-            }
+                    bid_cents
+                }
+                Err(e) => {
+                    warn!("[EXEC] Failed to get best bid on attempt {}: {}", attempt, e);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+            };
 
             let sell_price = cents_to_price(price_cents as u16);
 
@@ -2894,7 +3562,6 @@ ArbType::KalshiYesPolyNo => {
             }
 
             if remaining > 0.0001 {
-                price_cents = (price_cents - 2).max(1);
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
         }
@@ -2927,15 +3594,18 @@ Remaining: {:.4} contracts still open",
             );
             discord_alert(&msg).await;
 
+            // Partial close: return only the remaining unsold contracts so the
+            // excess-close logic doesn't try to re-sell already-sold contracts.
+            let remaining_int = remaining.ceil() as i64;
             return Ok((
                 0,
-                recon_filled,
+                remaining_int,
                 0,
                 total_revenue,
                 String::new(),
                 final_order_id,
                 0.0,
-                sell_qty_exact,
+                remaining,
             ));
         }
 
@@ -2969,15 +3639,17 @@ P&L: {}{}c",
         );
         discord_alert(&msg).await;
 
+        // Position fully closed by sell loop — return 0 for both legs so the
+        // excess-close logic doesn't try to sell contracts that no longer exist.
         return Ok((
             0,
-            recon_filled,
+            0,
             0,
             total_revenue,
             String::new(),
             final_order_id,
             0.0,
-            sell_qty_exact,
+            0.0,
         ));
     }
 
@@ -3020,7 +3692,8 @@ P&L: {}{}c",
         let mut exact = if fill.filled_size > 0.0 { Some(fill.filled_size) } else { None };
 
         if let Some(tracker) = &self.poly_user_fills {
-            let timeout_ms = 2000_u64;
+            let timeout_ms: u64 = std::env::var("EXEC_RECON_TIMEOUT_MS")
+                .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2000);
             let timeout = Duration::from_millis(timeout_ms);
             let min_size = fill.filled_size.max(0.0);
             if min_size > 0.0 {
@@ -3373,8 +4046,24 @@ P&L: {}{}c",
 
             if remaining > 0 {
                 // Walk the price UP by 2¢ to increase fill probability.
-                // (Starting from implied ask; step size matches Poly walk-down.)
-                limit_cents = (limit_cents + 2).min(99);
+                // Cap max buy-back price to entry + EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE to prevent catastrophic losses.
+                let max_buyback_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(5);
+                let max_limit = if entry_price_cents > 0 {
+                    (entry_price_cents + max_buyback_slippage).min(99)
+                } else {
+                    99 // No cap if we don't know entry price
+                };
+                limit_cents = (limit_cents + 2).min(max_limit);
+                if limit_cents >= max_limit && attempt > 3 {
+                    warn!(
+                        "[EXEC] Kalshi buy-back hit max price cap ({}c, entry={}c + {}c slippage) - {} contracts still open",
+                        max_limit, entry_price_cents, max_buyback_slippage, remaining
+                    );
+                    break;
+                }
                 let wait_ms = if attempt <= 10 { 200 } else if attempt <= 30 { 500 } else { 1000 };
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
@@ -3394,11 +4083,28 @@ P&L: {}{}c",
     }
 
     fn release_in_flight_delayed(&self, market_id: u16) {
+        let delay_secs: u64 = std::env::var("EXEC_IN_FLIGHT_DELAY_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10);
         if market_id < 512 {
             let in_flight = self.in_flight.clone();
             let bit = market_id % 64;
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                let mask = !(1u64 << bit);
+                in_flight[(market_id / 64) as usize].fetch_and(mask, Ordering::Release);
+            });
+        }
+    }
+
+    /// Release in-flight with a longer cooldown after hedge failures.
+    fn release_in_flight_failure(&self, market_id: u16, cooldown_secs: u64) {
+        if market_id < 512 {
+            let in_flight = self.in_flight.clone();
+            let bit = market_id % 64;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(cooldown_secs)).await;
                 let mask = !(1u64 << bit);
                 in_flight[(market_id / 64) as usize].fetch_and(mask, Ordering::Release);
             });

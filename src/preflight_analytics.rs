@@ -258,6 +258,56 @@ impl PreflightAnalytics {
     }
 
 
+    /// Get the fill rate for a specific market (by description substring match).
+    /// Returns (fill_rate, sample_count) or None if no data.
+    /// Only considers recent records (last `window` entries).
+    pub fn market_fill_rate(&self, market_desc: &str, window: usize) -> Option<(f64, usize)> {
+        let records = self.records.lock().unwrap();
+        let mut total = 0usize;
+        let mut fills = 0usize;
+
+        for r in records.iter().rev().take(window) {
+            if r.market.contains(market_desc) || market_desc.contains(&r.market) {
+                total += 1;
+                if r.full_fill {
+                    fills += 1;
+                }
+            }
+        }
+
+        if total >= 3 {
+            Some((fills as f64 / total as f64, total))
+        } else {
+            None // Not enough data
+        }
+    }
+
+    /// Get the fill rate for a market tag (league). Returns (fill_rate, sample_count) or None.
+    pub fn league_fill_rate(&self, league_tag: &str, window: usize) -> Option<(f64, usize)> {
+        let records = self.records.lock().unwrap();
+        let mut total = 0usize;
+        let mut fills = 0usize;
+
+        let tag_upper = league_tag.to_uppercase();
+        for r in records.iter().rev().take(window) {
+            let matches = r.market_tag.as_ref()
+                .map(|t| t.to_uppercase() == tag_upper)
+                .unwrap_or(false);
+            if matches {
+                total += 1;
+                if r.full_fill {
+                    fills += 1;
+                }
+            }
+        }
+
+        if total >= 5 {
+            Some((fills as f64 / total as f64, total))
+        } else {
+            None
+        }
+    }
+
     /// Generate summary statistics
     pub fn summary(&self) -> AnalyticsSummary {
         let records = self.records.lock().unwrap();

@@ -150,7 +150,7 @@ pub async fn run_ui_server(
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(8787);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
 
     let latency = Arc::new(LatencyState::new());
     let ui_state = Arc::new(UiState {

@@ -293,9 +293,29 @@ async fn main() -> Result<()> {
     // Initialize logging (allow RUST_LOG to override; default to info)
     let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter)
-        .init();
+
+    // Log to stderr (journal) + file appender if logs/ dir exists
+    let log_dir = std::path::Path::new("logs");
+    if log_dir.is_dir() {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let file_appender = tracing_appender::rolling::daily(log_dir, "bot.log");
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(file_appender);
+        let stderr_layer = tracing_subscriber::fmt::layer();
+
+        tracing_subscriber::registry()
+            .with(log_filter)
+            .with(stderr_layer)
+            .with(file_layer)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(log_filter)
+            .init();
+    }
 
     dotenvy::dotenv().ok();
 
