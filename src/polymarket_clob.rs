@@ -1218,9 +1218,9 @@ impl SharedAsyncClient {
             .max(25)
             .min(5_000);
 
-        // If the order doesn't appear after 10 attempts (~6 seconds with exponential backoff),
+        // If the order doesn't appear after 20 attempts (~12 seconds with exponential backoff),
         // it was likely rejected immediately. Stop polling and return 0 fill.
-        const PERMANENT_FAILURE_THRESHOLD: u32 = 10;
+        const PERMANENT_FAILURE_THRESHOLD: u32 = 20;
 
         let post_status = parsed.status.clone().unwrap_or_default();
 

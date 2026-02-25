@@ -5,7 +5,7 @@
 
 use anyhow::{Result, anyhow};
 use chrono::Timelike;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -236,6 +236,9 @@ pub struct ExecutionEngine {
 
     // Auto-blacklist: tracks consecutive failures per market
     failure_tracker: Mutex<MarketFailureTracker>,
+
+    // Kalshi tickers with unhedged (naked) positions — prevents re-entry
+    naked_kalshi_tickers: Mutex<HashSet<String>>,
 }
 
 impl ExecutionEngine {
@@ -273,6 +276,7 @@ impl ExecutionEngine {
             detail_log_limiter: Mutex::new(HashMap::new()),
             snapshot_fail_limiter: Mutex::new(HashMap::new()),
             failure_tracker: Mutex::new(MarketFailureTracker::new()),
+            naked_kalshi_tickers: Mutex::new(HashSet::new()),
         }
     }
 
@@ -534,6 +538,22 @@ impl ExecutionEngine {
                     error: Some("Auto-blacklisted"),
                 });
             }
+        }
+
+        // Naked Kalshi position guard — skip if we have unhedged contracts on this ticker
+        if self.naked_kalshi_tickers.lock().await.contains(pair.kalshi_market_ticker.as_ref()) {
+            warn!(
+                "[EXEC] Skipping {} — naked Kalshi position exists for ticker {}",
+                pair.description, pair.kalshi_market_ticker
+            );
+            self.release_in_flight(market_id);
+            return Ok(ExecutionResult {
+                market_id,
+                success: false,
+                profit_cents: 0,
+                latency_ns: self.clock.now_ns() - req.detected_ns,
+                error: Some("Naked Kalshi position exists"),
+            });
         }
 
         // Circuit breaker check
@@ -1759,28 +1779,41 @@ ArbType::PolyYesKalshiNo => {
                 "[EXEC][UCL] Poly min notional failed after Kalshi fill: notional=${:.4} < $1.00 (price={}c qty={})",
                 poly_notional, poly_price_to_use, kalshi_filled
             );
-            // Immediately buy back on Kalshi instead of leaving naked position
+            // Immediately sell the contracts we hold to unwind.
+            // "sell YES" = bought NO at (100-sell_limit)c. Unwind = sell NO. And vice versa.
+            let unwind_side: &'static str = if confirmed.kalshi_sell_side == "yes" { "no" } else { "yes" };
+            let entry_cost = (100 - confirmed.kalshi_sell_limit).clamp(1, 99);
+            let unwind_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(5);
+            let unwind_limit = (entry_cost - unwind_max_slippage).clamp(1, 99);
             warn!(
-                "[EXEC][KALSHI-FIRST] ⚠️ Immediate buy-back: {} contracts (sell was @{}c)",
-                kalshi_filled, confirmed.kalshi_sell_limit
+                "[EXEC][KALSHI-FIRST] ⚠️ Selling {} {} @{}c to unwind (entry={}c, sell was @{}c)",
+                kalshi_filled, unwind_side, unwind_limit, entry_cost, confirmed.kalshi_sell_limit
             );
-            let buyback_limit = (kalshi_cost_per_contract + 5).clamp(1, 99);
-            match self.kalshi.buy_ioc(
+            match self.kalshi.sell_ioc(
                 &pair.kalshi_market_ticker,
-                confirmed.kalshi_sell_side,
-                buyback_limit,
+                unwind_side,
+                unwind_limit,
                 kalshi_filled,
             ).await {
                 Ok(resp) => {
                     let bb_filled = resp.order.filled_count();
                     let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
-                    let pnl = kalshi_cost - bb_cost;
+                    let unfilled = kalshi_filled - bb_filled;
                     info!(
-                        "[EXEC][KALSHI-FIRST] Buy-back result: filled={}/{} cost={}c (P&L: {}c)",
-                        bb_filled, kalshi_filled, bb_cost, pnl
+                        "[EXEC][KALSHI-FIRST] Unwind result: filled={}/{} @{}c cost={}c",
+                        bb_filled, kalshi_filled, unwind_limit, bb_cost
                     );
+                    if unfilled > 0 {
+                        self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                    }
                 }
-                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+                Err(e) => {
+                    warn!("[EXEC][KALSHI-FIRST] Unwind sell error: {}", e);
+                    self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                }
             }
             return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
@@ -1844,42 +1877,57 @@ ArbType::PolyYesKalshiNo => {
         };
 
         if poly_filled <= 0 {
-            // Poly hedge failed — immediately buy back on Kalshi at a tight price
-            // instead of deferring to auto_close_background which escalates to 99c.
+            // Poly hedge failed — unwind by selling the contracts we hold.
+            // "sell YES" on Kalshi = bought NO contracts at (100 - sell_limit)c. Unwind = sell NO.
+            // "sell NO" on Kalshi = bought YES contracts at (100 - sell_limit)c. Unwind = sell YES.
+            let unwind_side: &'static str = if confirmed.kalshi_sell_side == "yes" { "no" } else { "yes" };
+
+            // Read live book to get actual current bid — entry price can be stale if market moved
+            let live_bid = match self.kalshi.get_orderbook_bids(&pair.kalshi_market_ticker).await {
+                Ok((yes_bid, no_bid)) => {
+                    let bid = if unwind_side == "yes" { yes_bid } else { no_bid };
+                    info!("[EXEC][KALSHI-FIRST] Live book for unwind: yes_bid={}c no_bid={}c, selling {} at bid={}c",
+                        yes_bid, no_bid, unwind_side, bid);
+                    bid
+                }
+                Err(e) => {
+                    warn!("[EXEC][KALSHI-FIRST] Failed to read live book for unwind: {}", e);
+                    (100 - confirmed.kalshi_sell_limit).clamp(1, 99)
+                }
+            };
+
+            // Sell at live bid minus 2c buffer to ensure fill even with slight movement
+            let unwind_limit = (live_bid - 2).clamp(1, 99);
             warn!(
-                "[EXEC][KALSHI-FIRST] ⚠️ Poly hedge failed (0 filled). Immediate Kalshi buy-back: {} contracts @{}c (sell was @{}c cost={}c)",
-                kalshi_filled, kalshi_cost_per_contract, confirmed.kalshi_sell_limit, kalshi_cost
+                "[EXEC][KALSHI-FIRST] ⚠️ Poly hedge failed (0 filled). Selling {} {} @{}c to unwind (live_bid={}c)",
+                kalshi_filled, unwind_side, unwind_limit, live_bid
             );
-            let buyback_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
-                .ok()
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(5);
-            let buyback_limit = (kalshi_cost_per_contract + buyback_max_slippage).clamp(1, 99);
-            match self.kalshi.buy_ioc(
+            match self.kalshi.sell_ioc(
                 &pair.kalshi_market_ticker,
-                confirmed.kalshi_sell_side,
-                buyback_limit,
+                unwind_side,
+                unwind_limit,
                 kalshi_filled,
             ).await {
                 Ok(resp) => {
                     let bb_filled = resp.order.filled_count();
                     let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
-                    let pnl = kalshi_cost - bb_cost;
                     let unfilled = kalshi_filled - bb_filled;
-                    if bb_filled > 0 {
-                        info!(
-                            "[EXEC][KALSHI-FIRST] ✅ Buy-back: {}/{} filled @limit={}c cost={}c (P&L: {}c)",
-                            bb_filled, kalshi_filled, buyback_limit, bb_cost, pnl
-                        );
-                    }
+                    info!(
+                        "[EXEC][KALSHI-FIRST] ✅ Unwind sell: {}/{} {} @{}c filled, cost={}c",
+                        bb_filled, kalshi_filled, unwind_side, unwind_limit, bb_cost
+                    );
                     if unfilled > 0 {
                         warn!(
-                            "[EXEC][KALSHI-FIRST] ⚠️ Buy-back partial: {} contracts still naked (limit={}c was too tight)",
-                            unfilled, buyback_limit
+                            "[EXEC][KALSHI-FIRST] ⚠️ Unwind incomplete: {} contracts remain",
+                            unfilled
                         );
+                        self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
                     }
                 }
-                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+                Err(e) => {
+                    warn!("[EXEC][KALSHI-FIRST] Unwind sell error: {}", e);
+                    self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                }
             }
             // Return (0, 0) so auto_close_background doesn't try to close again
             return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
@@ -1947,33 +1995,57 @@ ArbType::PolyYesKalshiNo => {
             }
         } else if kalshi_filled > poly_filled {
             let excess = kalshi_filled - poly_filled;
+            let unwind_side: &'static str = if confirmed.kalshi_sell_side == "yes" { "no" } else { "yes" };
             if order_debug_enabled() {
                 info!(
-                    "[EXEC][UCL] Kalshi excess detected: kalshi={} poly={} -> buying {} back on Kalshi (market)",
-                    kalshi_filled, poly_filled, excess
+                    "[EXEC][UCL] Kalshi excess detected: kalshi={} poly={} -> selling {} {} contracts to unwind",
+                    kalshi_filled, poly_filled, excess, unwind_side
                 );
             }
 
             let (close_filled, _close_cost, close_order_id): (i64, i64, String) = if kalshi_dry_run {
                 info!(
-                    "[EXEC][KALSHI] DRY RUN - would BUY_MKT {} x{} (ticker={})",
-                    confirmed.kalshi_sell_side, excess, pair.kalshi_market_ticker
+                    "[EXEC][KALSHI] DRY RUN - would SELL_MKT {} x{} (ticker={})",
+                    unwind_side, excess, pair.kalshi_market_ticker
                 );
                 let simulated_cost = kalshi_cost_per_contract * excess;
-                (excess, simulated_cost, format!("DRY_RUN_MKT_BUY_{}", excess))
+                (excess, simulated_cost, format!("DRY_RUN_MKT_SELL_{}", excess))
             } else {
-                let (filled, cost) = Self::kalshi_buy_back_loop(
-                    self.kalshi.clone(),
+                // Read live book for current bid instead of using stale entry price
+                let live_bid = match self.kalshi.get_orderbook_bids(&pair.kalshi_market_ticker).await {
+                    Ok((yb, nb)) => {
+                        let bid = if unwind_side == "yes" { yb } else { nb };
+                        info!("[EXEC][KALSHI] Live book for excess close: bid={}c for {}", bid, unwind_side);
+                        bid
+                    }
+                    Err(e) => {
+                        warn!("[EXEC][KALSHI] Failed to read live book for excess close: {}", e);
+                        kalshi_cost_per_contract.clamp(1, 99)
+                    }
+                };
+                let unwind_limit = (live_bid - 2).clamp(1, 99);
+                match self.kalshi.sell_ioc(
                     &pair.kalshi_market_ticker,
-                    confirmed.kalshi_sell_side,
+                    unwind_side,
+                    unwind_limit,
                     excess,
-                    kalshi_cost_per_contract,
-                    0,
-                    0,
-                ).await;
-                (filled, cost, String::new())
+                ).await {
+                    Ok(resp) => {
+                        let filled = resp.order.filled_count();
+                        let cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
+                        (filled, cost, resp.order.order_id)
+                    }
+                    Err(e) => {
+                        warn!("[EXEC][KALSHI] unwind sell error: {}", e);
+                        self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                        (0, 0, String::new())
+                    }
+                }
             };
 
+            if close_filled < excess {
+                self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+            }
             if close_filled > 0 {
                 kalshi_filled -= close_filled;
                 let close_cost_est = kalshi_cost_per_contract * close_filled;
@@ -2839,28 +2911,41 @@ ArbType::KalshiYesPolyNo => {
                 "[EXEC][UCL] Poly min notional failed after Kalshi fill: notional=${:.4} < $1.00 (price={}c qty={})",
                 poly_notional, poly_price_to_use, kalshi_filled
             );
-            // Immediately buy back on Kalshi instead of leaving naked position
+            // Immediately sell the contracts we hold to unwind.
+            // "sell YES" = bought NO at (100-sell_limit)c. Unwind = sell NO. And vice versa.
+            let unwind_side: &'static str = if confirmed.kalshi_sell_side == "yes" { "no" } else { "yes" };
+            let entry_cost = (100 - confirmed.kalshi_sell_limit).clamp(1, 99);
+            let unwind_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(5);
+            let unwind_limit = (entry_cost - unwind_max_slippage).clamp(1, 99);
             warn!(
-                "[EXEC][KALSHI-FIRST] ⚠️ Immediate buy-back: {} contracts (sell was @{}c)",
-                kalshi_filled, confirmed.kalshi_sell_limit
+                "[EXEC][KALSHI-FIRST] ⚠️ Selling {} {} @{}c to unwind (entry={}c, sell was @{}c)",
+                kalshi_filled, unwind_side, unwind_limit, entry_cost, confirmed.kalshi_sell_limit
             );
-            let buyback_limit = (kalshi_cost_per_contract + 5).clamp(1, 99);
-            match self.kalshi.buy_ioc(
+            match self.kalshi.sell_ioc(
                 &pair.kalshi_market_ticker,
-                confirmed.kalshi_sell_side,
-                buyback_limit,
+                unwind_side,
+                unwind_limit,
                 kalshi_filled,
             ).await {
                 Ok(resp) => {
                     let bb_filled = resp.order.filled_count();
                     let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
-                    let pnl = kalshi_cost - bb_cost;
+                    let unfilled = kalshi_filled - bb_filled;
                     info!(
-                        "[EXEC][KALSHI-FIRST] Buy-back result: filled={}/{} cost={}c (P&L: {}c)",
-                        bb_filled, kalshi_filled, bb_cost, pnl
+                        "[EXEC][KALSHI-FIRST] Unwind result: filled={}/{} @{}c cost={}c",
+                        bb_filled, kalshi_filled, unwind_limit, bb_cost
                     );
+                    if unfilled > 0 {
+                        self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                    }
                 }
-                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+                Err(e) => {
+                    warn!("[EXEC][KALSHI-FIRST] Unwind sell error: {}", e);
+                    self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                }
             }
             return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
         }
@@ -2924,41 +3009,57 @@ ArbType::KalshiYesPolyNo => {
         };
 
         if poly_filled <= 0 {
-            // Poly hedge failed — immediately buy back on Kalshi at a tight price
+            // Poly hedge failed — unwind by selling the contracts we hold.
+            // "sell YES" on Kalshi = bought NO contracts at (100 - sell_limit)c. Unwind = sell NO.
+            // "sell NO" on Kalshi = bought YES contracts at (100 - sell_limit)c. Unwind = sell YES.
+            let unwind_side: &'static str = if confirmed.kalshi_sell_side == "yes" { "no" } else { "yes" };
+
+            // Read live book to get actual current bid — entry price can be stale if market moved
+            let live_bid = match self.kalshi.get_orderbook_bids(&pair.kalshi_market_ticker).await {
+                Ok((yes_bid, no_bid)) => {
+                    let bid = if unwind_side == "yes" { yes_bid } else { no_bid };
+                    info!("[EXEC][KALSHI-FIRST] Live book for unwind: yes_bid={}c no_bid={}c, selling {} at bid={}c",
+                        yes_bid, no_bid, unwind_side, bid);
+                    bid
+                }
+                Err(e) => {
+                    warn!("[EXEC][KALSHI-FIRST] Failed to read live book for unwind: {}", e);
+                    (100 - confirmed.kalshi_sell_limit).clamp(1, 99)
+                }
+            };
+
+            // Sell at live bid minus 2c buffer to ensure fill even with slight movement
+            let unwind_limit = (live_bid - 2).clamp(1, 99);
             warn!(
-                "[EXEC][KALSHI-FIRST] ⚠️ Poly hedge failed (0 filled). Immediate Kalshi buy-back: {} contracts @{}c (sell was @{}c cost={}c)",
-                kalshi_filled, kalshi_cost_per_contract, confirmed.kalshi_sell_limit, kalshi_cost
+                "[EXEC][KALSHI-FIRST] ⚠️ Poly hedge failed (0 filled). Selling {} {} @{}c to unwind (live_bid={}c)",
+                kalshi_filled, unwind_side, unwind_limit, live_bid
             );
-            let buyback_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
-                .ok()
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(5);
-            let buyback_limit = (kalshi_cost_per_contract + buyback_max_slippage).clamp(1, 99);
-            match self.kalshi.buy_ioc(
+            match self.kalshi.sell_ioc(
                 &pair.kalshi_market_ticker,
-                confirmed.kalshi_sell_side,
-                buyback_limit,
+                unwind_side,
+                unwind_limit,
                 kalshi_filled,
             ).await {
                 Ok(resp) => {
                     let bb_filled = resp.order.filled_count();
                     let bb_cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
-                    let pnl = kalshi_cost - bb_cost;
                     let unfilled = kalshi_filled - bb_filled;
-                    if bb_filled > 0 {
-                        info!(
-                            "[EXEC][KALSHI-FIRST] ✅ Buy-back: {}/{} filled @limit={}c cost={}c (P&L: {}c)",
-                            bb_filled, kalshi_filled, buyback_limit, bb_cost, pnl
-                        );
-                    }
+                    info!(
+                        "[EXEC][KALSHI-FIRST] ✅ Unwind sell: {}/{} {} @{}c filled, cost={}c",
+                        bb_filled, kalshi_filled, unwind_side, unwind_limit, bb_cost
+                    );
                     if unfilled > 0 {
                         warn!(
-                            "[EXEC][KALSHI-FIRST] ⚠️ Buy-back partial: {} contracts still naked (limit={}c was too tight)",
-                            unfilled, buyback_limit
+                            "[EXEC][KALSHI-FIRST] ⚠️ Unwind incomplete: {} contracts remain",
+                            unfilled
                         );
+                        self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
                     }
                 }
-                Err(e) => warn!("[EXEC][KALSHI-FIRST] Buy-back error: {}", e),
+                Err(e) => {
+                    warn!("[EXEC][KALSHI-FIRST] Unwind sell error: {}", e);
+                    self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                }
             }
             // Return (0, 0) so auto_close_background doesn't try to close again
             return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
@@ -3026,33 +3127,57 @@ ArbType::KalshiYesPolyNo => {
             }
         } else if kalshi_filled > poly_filled {
             let excess = kalshi_filled - poly_filled;
+            let unwind_side: &'static str = if confirmed.kalshi_sell_side == "yes" { "no" } else { "yes" };
             if order_debug_enabled() {
                 info!(
-                    "[EXEC][UCL] Kalshi excess detected: kalshi={} poly={} -> buying {} back on Kalshi (market)",
-                    kalshi_filled, poly_filled, excess
+                    "[EXEC][UCL] Kalshi excess detected: kalshi={} poly={} -> selling {} {} contracts to unwind",
+                    kalshi_filled, poly_filled, excess, unwind_side
                 );
             }
 
             let (close_filled, _close_cost, close_order_id): (i64, i64, String) = if kalshi_dry_run {
                 info!(
-                    "[EXEC][KALSHI] DRY RUN - would BUY_MKT {} x{} (ticker={})",
-                    confirmed.kalshi_sell_side, excess, pair.kalshi_market_ticker
+                    "[EXEC][KALSHI] DRY RUN - would SELL_MKT {} x{} (ticker={})",
+                    unwind_side, excess, pair.kalshi_market_ticker
                 );
                 let simulated_cost = kalshi_cost_per_contract * excess;
-                (excess, simulated_cost, format!("DRY_RUN_MKT_BUY_{}", excess))
+                (excess, simulated_cost, format!("DRY_RUN_MKT_SELL_{}", excess))
             } else {
-                let (filled, cost) = Self::kalshi_buy_back_loop(
-                    self.kalshi.clone(),
+                // Read live book for current bid instead of using stale entry price
+                let live_bid = match self.kalshi.get_orderbook_bids(&pair.kalshi_market_ticker).await {
+                    Ok((yb, nb)) => {
+                        let bid = if unwind_side == "yes" { yb } else { nb };
+                        info!("[EXEC][KALSHI] Live book for excess close: bid={}c for {}", bid, unwind_side);
+                        bid
+                    }
+                    Err(e) => {
+                        warn!("[EXEC][KALSHI] Failed to read live book for excess close: {}", e);
+                        kalshi_cost_per_contract.clamp(1, 99)
+                    }
+                };
+                let unwind_limit = (live_bid - 2).clamp(1, 99);
+                match self.kalshi.sell_ioc(
                     &pair.kalshi_market_ticker,
-                    confirmed.kalshi_sell_side,
+                    unwind_side,
+                    unwind_limit,
                     excess,
-                    kalshi_cost_per_contract,
-                    0,
-                    0,
-                ).await;
-                (filled, cost, String::new())
+                ).await {
+                    Ok(resp) => {
+                        let filled = resp.order.filled_count();
+                        let cost = resp.order.taker_fill_cost.unwrap_or(0) + resp.order.maker_fill_cost.unwrap_or(0);
+                        (filled, cost, resp.order.order_id)
+                    }
+                    Err(e) => {
+                        warn!("[EXEC][KALSHI] unwind sell error: {}", e);
+                        self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+                        (0, 0, String::new())
+                    }
+                }
             };
 
+            if close_filled < excess {
+                self.naked_kalshi_tickers.lock().await.insert(pair.kalshi_market_ticker.to_string());
+            }
             if close_filled > 0 {
                 kalshi_filled -= close_filled;
                 let close_cost_est = kalshi_cost_per_contract * close_filled;
@@ -3849,30 +3974,31 @@ P&L: {}{}c",
             }
 
             ArbType::KalshiOnly => {
-                let side = if yes_filled > no_filled { "yes" } else { "no" };
-                // KalshiOnly is currently disabled, but keep logic correct: if we have excess on one side,
-                // the safest neutralization is to BUY back what we sold.
-                if use_new_close_logic {
-                    let (filled, cost) = Self::kalshi_buy_back_loop(
-                        kalshi.clone(),
-                        &kalshi_ticker,
-                        side,
-                        excess,
-                        original_cost_per_contract,
-                        _kalshi_yes_bid,
-                        _kalshi_no_bid,
-                    ).await;
-                    log_close_pnl("Kalshi", filled, cost, true);
-                } else {
-                    match kalshi.buy_market(&kalshi_ticker, side, excess).await {
-                        Ok(resp) => {
-                            info!("[EXEC][KALSHI] hedge response: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
-                            let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
-                                + resp.order.maker_fill_cost.unwrap_or(0);
-                            log_close_pnl("Kalshi", resp.order.filled_count(), proceeds, true);
-                        }
-                        Err(e) => warn!("[EXEC] ⚠️ Failed to close Kalshi excess: {}", e),
+                // KalshiOnly: sell the excess contracts we hold
+                let sell_side = if yes_filled > no_filled { "yes" } else { "no" };
+                let live_bid = match kalshi.get_orderbook_bids(&kalshi_ticker).await {
+                    Ok((yb, nb)) => {
+                        let bid = if sell_side == "yes" { yb } else { nb };
+                        info!("[EXEC] Live book for auto-close: bid={}c, selling {} {}", bid, excess, sell_side);
+                        bid
                     }
+                    Err(e) => {
+                        warn!("[EXEC] Failed to read live book for auto-close: {}", e);
+                        original_cost_per_contract.clamp(1, 99)
+                    }
+                };
+                let sell_limit = (live_bid - 2).clamp(1, 99);
+                match kalshi.sell_ioc(&kalshi_ticker, sell_side, sell_limit, excess).await {
+                    Ok(resp) => {
+                        let filled = resp.order.filled_count();
+                        let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
+                            + resp.order.maker_fill_cost.unwrap_or(0);
+                        log_close_pnl("Kalshi", filled, proceeds, false);
+                        if filled < excess {
+                            warn!("[EXEC] ⚠️ Auto-close incomplete: {}/{} filled", filled, excess);
+                        }
+                    }
+                    Err(e) => warn!("[EXEC] ⚠️ Failed to close Kalshi excess: {}", e),
                 }
             }
 
@@ -3895,56 +4021,60 @@ P&L: {}{}c",
                         Err(e) => warn!("[EXEC] ⚠️ Failed to close Poly excess: {}", e),
                     }
                 } else {
-                    // For this arb, the Kalshi leg is SELL YES ("NO-equivalent"). If it's excess, we must BUY YES back.
-                    if use_new_close_logic {
-                        let (filled, cost) = Self::kalshi_buy_back_loop(
-                            kalshi.clone(),
-                            &kalshi_ticker,
-                            "yes",
-                            excess,
-                            original_cost_per_contract,
-                            _kalshi_yes_bid,
-                            _kalshi_no_bid,
-                        ).await;
-                        log_close_pnl("Kalshi", filled, cost, true);
-                    } else {
-                        match kalshi.buy_market(&kalshi_ticker, "yes", excess).await {
-                            Ok(resp) => {
-                                info!("[EXEC][KALSHI] hedge response: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
-                                let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
-                                log_close_pnl("Kalshi", resp.order.filled_count(), proceeds, true);
-                            }
-                            Err(e) => warn!("[EXEC] ⚠️ Failed to close Kalshi excess: {}", e),
+                    // PolyYesKalshiNo: Kalshi leg was SELL YES = bought NO contracts. Excess = sell NO.
+                    let unwind_side = "no";
+                    let live_bid = match kalshi.get_orderbook_bids(&kalshi_ticker).await {
+                        Ok((_yb, nb)) => {
+                            info!("[EXEC] Live book for auto-close: no_bid={}c, selling {} {}", nb, excess, unwind_side);
+                            nb
                         }
+                        Err(e) => {
+                            warn!("[EXEC] Failed to read live book for auto-close: {}", e);
+                            original_cost_per_contract.clamp(1, 99)
+                        }
+                    };
+                    let sell_limit = (live_bid - 2).clamp(1, 99);
+                    match kalshi.sell_ioc(&kalshi_ticker, unwind_side, sell_limit, excess).await {
+                        Ok(resp) => {
+                            let filled = resp.order.filled_count();
+                            let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
+                                + resp.order.maker_fill_cost.unwrap_or(0);
+                            log_close_pnl("Kalshi", filled, proceeds, false);
+                            if filled < excess {
+                                warn!("[EXEC] ⚠️ Auto-close incomplete: {}/{} filled", filled, excess);
+                            }
+                        }
+                        Err(e) => warn!("[EXEC] ⚠️ Failed to close Kalshi excess: {}", e),
                     }
                 }
             }
 
             ArbType::KalshiYesPolyNo => {
                 if yes_filled > no_filled {
-                    // For this arb, the Kalshi leg is SELL NO ("YES-equivalent"). If it's excess, we must BUY NO back.
-                    if use_new_close_logic {
-                        let (filled, cost) = Self::kalshi_buy_back_loop(
-                            kalshi.clone(),
-                            &kalshi_ticker,
-                            "no",
-                            excess,
-                            original_cost_per_contract,
-                            _kalshi_yes_bid,
-                            _kalshi_no_bid,
-                        ).await;
-                        log_close_pnl("Kalshi", filled, cost, true);
-                    } else {
-                        match kalshi.buy_market(&kalshi_ticker, "no", excess).await {
-                            Ok(resp) => {
-                                info!("[EXEC][KALSHI] hedge response: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
-                                let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
-                                log_close_pnl("Kalshi", resp.order.filled_count(), proceeds, true);
-                            }
-                            Err(e) => warn!("[EXEC] ⚠️ Failed to close Kalshi excess: {}", e),
+                    // KalshiYesPolyNo: Kalshi leg was SELL NO = bought YES contracts. Excess = sell YES.
+                    let unwind_side = "yes";
+                    let live_bid = match kalshi.get_orderbook_bids(&kalshi_ticker).await {
+                        Ok((yb, _nb)) => {
+                            info!("[EXEC] Live book for auto-close: yes_bid={}c, selling {} {}", yb, excess, unwind_side);
+                            yb
                         }
+                        Err(e) => {
+                            warn!("[EXEC] Failed to read live book for auto-close: {}", e);
+                            original_cost_per_contract.clamp(1, 99)
+                        }
+                    };
+                    let sell_limit = (live_bid - 2).clamp(1, 99);
+                    match kalshi.sell_ioc(&kalshi_ticker, unwind_side, sell_limit, excess).await {
+                        Ok(resp) => {
+                            let filled = resp.order.filled_count();
+                            let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
+                                + resp.order.maker_fill_cost.unwrap_or(0);
+                            log_close_pnl("Kalshi", filled, proceeds, false);
+                            if filled < excess {
+                                warn!("[EXEC] ⚠️ Auto-close incomplete: {}/{} filled", filled, excess);
+                            }
+                        }
+                        Err(e) => warn!("[EXEC] ⚠️ Failed to close Kalshi excess: {}", e),
                     }
                 } else {
                     let bid = if yes_filled > no_filled { poly_yes_bid } else { poly_no_bid };

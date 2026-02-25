@@ -133,35 +133,51 @@ impl<'a> KalshiOrderRequest<'a> {
         }
     }
 
-    /// Create a market sell order
+    /// Create a market sell order (IOC at worst price since Kalshi requires a price field)
     pub fn market_sell(ticker: Cow<'a, str>, side: &'static str, count: i64, client_order_id: Cow<'a, str>) -> Self {
+        // Kalshi rejects order_type="market" with no price. Use IOC at 1c (worst sell price)
+        // to simulate a market sell that sweeps all available bids.
+        let (yes_price, no_price) = if side == "yes" {
+            (Some(1_i64), None)
+        } else {
+            (None, Some(1_i64))
+        };
+
         Self {
             ticker,
             action: "sell",
             side,
-            order_type: "market",
+            order_type: "limit",
             count,
-            yes_price: None,
-            no_price: None,
+            yes_price,
+            no_price,
             client_order_id,
             expiration_ts: None,
-            time_in_force: None,
+            time_in_force: Some("immediate_or_cancel"),
         }
     }
 
-    /// Create a market buy order
+    /// Create a market buy order (IOC at worst price since Kalshi requires a price field)
     pub fn market_buy(ticker: Cow<'a, str>, side: &'static str, count: i64, client_order_id: Cow<'a, str>) -> Self {
+        // Kalshi rejects order_type="market" with no price. Use IOC at 99c (worst buy price)
+        // to simulate a market buy that sweeps all available asks.
+        let (yes_price, no_price) = if side == "yes" {
+            (Some(99_i64), None)
+        } else {
+            (None, Some(99_i64))
+        };
+
         Self {
             ticker,
             action: "buy",
             side,
-            order_type: "market",
+            order_type: "limit",
             count,
-            yes_price: None,
-            no_price: None,
+            yes_price,
+            no_price,
             client_order_id,
             expiration_ts: None,
-            time_in_force: None,
+            time_in_force: Some("immediate_or_cancel"),
         }
     }
 }
