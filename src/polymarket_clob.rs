@@ -3,7 +3,7 @@
 //! This module provides high-performance order execution for the Polymarket CLOB,
 //! including pre-computed authentication credentials and optimized request handling.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use base64::Engine;
@@ -20,6 +20,7 @@ use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{ info, warn, debug};
+use crate::polymarket_user_ws::PolyUserFillTracker;
 
 const USER_AGENT: &str = "py_clob_client";
 const MSG_TO_SIGN: &str = "This message attests that I control the given wallet";
@@ -35,6 +36,18 @@ fn order_debug_enabled() -> bool {
     std::env::var("ORDER_DEBUG")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+/// When enabled, BUY FOK orders use floor-quantized USDC (slightly less budget)
+/// instead of ceil-quantized (slightly more budget). Reduces over-fill headroom
+/// by at most $0.01 per order. Default: disabled (current behavior preserved).
+fn poly_usdc_floor_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("EXEC_POLY_USDC_FLOOR")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,7 +351,11 @@ pub fn get_order_amounts_buy(taker_share_micro: u64, price_bps: u64) -> (i32, u1
     let raw = ceil_div_u128(numer, 10_000u128);
 
     // Enforce 2dp USDC for marketable orders.
-    let maker = quantize_ceil(raw, POLY_USDC_QUANT);
+    let maker = if poly_usdc_floor_enabled() {
+        quantize_floor(raw, POLY_USDC_QUANT)
+    } else {
+        quantize_ceil(raw, POLY_USDC_QUANT)
+    };
     (0, maker, taker)
 }
 
@@ -888,6 +905,8 @@ pub struct SharedAsyncClient {
     /// Serialize Poly order submissions to prevent burst rejections from rate limiting.
     /// Polymarket silently drops concurrent FOK orders from the same account.
     order_semaphore: tokio::sync::Semaphore,
+    /// Optional WS-based fill tracker for detecting fills faster than REST polling.
+    fill_tracker: Option<Arc<PolyUserFillTracker>>,
 }
 
 impl SharedAsyncClient {
@@ -899,7 +918,13 @@ impl SharedAsyncClient {
             neg_risk_cache: std::sync::RwLock::new(HashMap::new()),
             fee_rate_cache: std::sync::RwLock::new(HashMap::new()),
             order_semaphore: tokio::sync::Semaphore::new(1),
+            fill_tracker: None,
         }
+    }
+
+    /// Set the WS fill tracker so the polling loop can detect fills faster.
+    pub fn set_fill_tracker(&mut self, tracker: Arc<PolyUserFillTracker>) {
+        self.fill_tracker = Some(tracker);
     }
 
     /// Load neg_risk cache from JSON file (output of build_sports_cache.py)
@@ -1223,8 +1248,16 @@ impl SharedAsyncClient {
         const PERMANENT_FAILURE_THRESHOLD: u32 = 20;
 
         let post_status = parsed.status.clone().unwrap_or_default();
+        let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
         for attempt in 0..max_attempts {
+            if tokio::time::Instant::now() >= poll_deadline {
+                warn!(
+                    "[POLY][ORDER] Hard timeout (30s) reached at attempt {} — using last known state",
+                    attempt
+                );
+                break;
+            }
             match self.inner.get_order_async(&order_id, &self.creds).await {
                 Ok(info) => {
                     if matches!(order_type, PolyOrderType::FAK) {
@@ -1245,6 +1278,24 @@ impl SharedAsyncClient {
                         && (attempt + 1) < max_attempts;
 
                     if should_wait {
+                        // Check WS tracker before sleeping — it may already have the fill
+                        if let Some(ref tracker) = self.fill_tracker {
+                            if let Some(snap) = tracker.snapshot(&order_id).await {
+                                info!(
+                                    "[POLY][GET_ORDER] WS tracker detected fill during delayed polling: size={:.4} cost={:.4} order_id={}",
+                                    snap.total_size, snap.total_cost, order_id
+                                );
+                                order_info = Some(PolymarketOrderResponse {
+                                    status: "MATCHED".to_string(),
+                                    size_matched: format!("{:.6}", snap.total_size),
+                                    price: format!("{:.6}", if snap.total_size > 0.0 { snap.total_cost / snap.total_size } else { 0.0 }),
+                                    associate_trades: vec![],
+                                });
+                                break;
+                            }
+                        }
+
+                        order_info = Some(info.clone());
                         let delay_ms = base_delay_ms.saturating_mul((attempt + 1) as u64);
                         if order_debug_enabled() && attempt % 3 == 0 {
                             info!(
@@ -1276,6 +1327,23 @@ impl SharedAsyncClient {
                     // If we've retried many times and still getting empty responses, the order
                     // was likely rejected/cancelled immediately and will never appear.
                     if transient && attempt + 1 >= PERMANENT_FAILURE_THRESHOLD {
+                        // Last chance: check WS tracker before giving up
+                        if let Some(ref tracker) = self.fill_tracker {
+                            if let Some(snap) = tracker.snapshot(&order_id).await {
+                                info!(
+                                    "[POLY][GET_ORDER] WS tracker rescued fill at permanent-failure threshold: size={:.4} cost={:.4} order_id={}",
+                                    snap.total_size, snap.total_cost, order_id
+                                );
+                                return Ok(PolyFillAsync {
+                                    order_id,
+                                    filled_size: snap.total_size,
+                                    fill_cost: snap.total_cost,
+                                    fill_cost_is_actual: true,
+                                    associate_trades: vec![],
+                                });
+                            }
+                        }
+
                         let elapsed_secs = ((attempt + 1) as u64 * base_delay_ms) / 1000;
                         warn!(
                             "[POLY][GET_ORDER] order not found after {} attempts (~{}s) - likely rejected: order_id={}",
@@ -1287,7 +1355,29 @@ impl SharedAsyncClient {
                     }
 
                     if transient && attempt + 1 < max_attempts {
-                        let delay_ms = base_delay_ms.saturating_mul((attempt + 1) as u64);
+                        // Check WS tracker before sleeping — may already have fill data
+                        if let Some(ref tracker) = self.fill_tracker {
+                            if let Some(snap) = tracker.snapshot(&order_id).await {
+                                info!(
+                                    "[POLY][GET_ORDER] WS tracker has fill while REST failing: size={:.4} cost={:.4} order_id={}",
+                                    snap.total_size, snap.total_cost, order_id
+                                );
+                                return Ok(PolyFillAsync {
+                                    order_id,
+                                    filled_size: snap.total_size,
+                                    fill_cost: snap.total_cost,
+                                    fill_cost_is_actual: true,
+                                    associate_trades: vec![],
+                                });
+                            }
+                        }
+
+                        let delay_ms = if msg.contains("empty/null body") && attempt < 3 {
+                            1_500
+                        } else {
+                            base_delay_ms.saturating_mul((attempt + 1) as u64)
+                        };
+                        let delay_ms = delay_ms.min(2000);
                         debug!(
                             "[POLY][GET_ORDER] transient (attempt {}/{}): {} (sleep {}ms)",
                             attempt + 1,
@@ -1302,6 +1392,29 @@ impl SharedAsyncClient {
                 }
             }
         }
+        // Final fallback: if REST never returned a usable response, check WS tracker
+        if order_info.is_none() {
+            info!(
+                "[POLY][ORDER] REST polling exhausted after {} attempts — checking WS fill tracker",
+                max_attempts
+            );
+            if let Some(ref tracker) = self.fill_tracker {
+                if let Some(snap) = tracker.snapshot(&order_id).await {
+                    info!(
+                        "[POLY][ORDER] WS fill tracker recovered: filled={} contracts",
+                        snap.total_size
+                    );
+                    return Ok(PolyFillAsync {
+                        order_id,
+                        filled_size: snap.total_size,
+                        fill_cost: snap.total_cost,
+                        fill_cost_is_actual: true,
+                        associate_trades: vec![],
+                    });
+                }
+            }
+        }
+
         let order_info = order_info.ok_or_else(|| anyhow!("get_order never returned a usable response"))?;
         let filled_size: f64 = order_info.size_matched.parse().unwrap_or(0.0);
         let order_price: f64 = order_info.price.parse().unwrap_or(price);

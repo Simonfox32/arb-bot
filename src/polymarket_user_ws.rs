@@ -6,16 +6,12 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::time::{interval, Duration, Instant};
+use tokio::time::{interval, timeout, Duration, Instant};
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{
-        client::IntoClientRequest,
-        http::HeaderValue,
-        Message,
-    },
+    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{POLYMARKET_USER_WS_URL, POLY_PING_INTERVAL_SECS, WS_RECONNECT_DELAY_SECS};
 use crate::polymarket_clob::PreparedCreds;
@@ -37,11 +33,24 @@ struct OrderFillAgg {
 #[derive(Debug, Default)]
 pub struct PolyUserFillTracker {
     fills: Mutex<HashMap<String, OrderFillAgg>>,
+    trade_count: std::sync::atomic::AtomicU64,
 }
 
 impl PolyUserFillTracker {
     pub fn new() -> Self {
-        Self { fills: Mutex::new(HashMap::new()) }
+        Self {
+            fills: Mutex::new(HashMap::new()),
+            trade_count: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn trade_count(&self) -> u64 {
+        self.trade_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn reset_trade_count(&self) {
+        self.trade_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn record_trade_for_order(
@@ -60,6 +69,8 @@ impl PolyUserFillTracker {
         if !entry.trade_ids.insert(trade_id.to_string()) {
             return;
         }
+        self.trade_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         entry.total_size += size;
         entry.total_cost += size * price;
         entry.last_update = ts;
@@ -150,6 +161,8 @@ pub async fn run_user_ws(creds: PreparedCreds, tracker: Arc<PolyUserFillTracker>
         match run_user_ws_once(creds.clone(), tracker.clone()).await {
             Ok(()) => {
                 backoff_secs = WS_RECONNECT_DELAY_SECS.max(1);
+                tokio::time::sleep(Duration::from_secs(WS_RECONNECT_DELAY_SECS.max(2))).await;
+                info!("[POLY][USER] Reconnecting after normal disconnect...");
             }
             Err(e) => {
                 warn!("[POLY][USER] WS error: {:#}", e);
@@ -174,15 +187,56 @@ async fn run_user_ws_once(creds: PreparedCreds, tracker: Arc<PolyUserFillTracker
         secret: creds.api_secret(),
         passphrase: creds.api_passphrase(),
     };
+    let markets = user_ws_markets();
+    if markets.is_empty() {
+        info!("[POLY][USER] Subscribing to ALL user trades (no market filter)");
+    } else {
+        info!(
+            "[POLY][USER] Subscribing to {} specific markets",
+            markets.len()
+        );
+    }
     let subscribe = UserSubscribeMessage {
         msg_type: "user",
-        markets: user_ws_markets(),
+        markets,
         auth,
     };
-    write.send(Message::Text(serde_json::to_string(&subscribe)?)).await?;
+    write
+        .send(Message::Text(serde_json::to_string(&subscribe)?))
+        .await?;
+
+    let connection_start = Instant::now();
+    tracker.reset_trade_count();
+    let mut last_message;
+    let mut last_health_log = connection_start;
+    match timeout(Duration::from_secs(10), read.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            last_message = Instant::now();
+            handle_user_message(&text, &tracker).await;
+        }
+        Ok(Some(Ok(Message::Ping(data)))) => {
+            let _ = write.send(Message::Pong(data)).await;
+            last_message = Instant::now();
+        }
+        Ok(Some(Ok(Message::Pong(_)))) => {
+            last_message = Instant::now();
+        }
+        Ok(Some(Ok(Message::Close(frame)))) => {
+            warn!("[POLY][USER] Server closed: {:?}", frame);
+            return Ok(());
+        }
+        Ok(Some(Err(e))) => return Err(e.into()),
+        Ok(None) => return Ok(()),
+        Ok(Some(Ok(_))) => {
+            last_message = Instant::now();
+        }
+        Err(_) => {
+            error!("[POLY][USER] No subscription acknowledgment/message within 10s, reconnecting");
+            return Ok(());
+        }
+    }
 
     let mut ping_interval = interval(Duration::from_secs(POLY_PING_INTERVAL_SECS));
-    let mut last_message = Instant::now();
 
     loop {
         tokio::select! {
@@ -219,6 +273,26 @@ async fn run_user_ws_once(creds: PreparedCreds, tracker: Arc<PolyUserFillTracker
             warn!("[POLY][USER] Stale connection, reconnecting...");
             break;
         }
+
+        if last_health_log.elapsed() > Duration::from_secs(300) {
+            let count = tracker.trade_count();
+            if count == 0 {
+                let elapsed_secs = connection_start.elapsed().as_secs();
+                if connection_start.elapsed() > Duration::from_secs(600) {
+                    error!(
+                        "[POLY][USER] WS health: 0 trades after {}s — forcing reconnect",
+                        elapsed_secs
+                    );
+                    break;
+                }
+                warn!(
+                    "[POLY][USER] WS health: 0 trades received — subscription may not be working"
+                );
+            } else {
+                info!("[POLY][USER] WS health: {} trades received", count);
+            }
+            last_health_log = Instant::now();
+        }
     }
 
     Ok(())
@@ -242,13 +316,26 @@ async fn handle_user_message(text: &str, tracker: &Arc<PolyUserFillTracker>) {
             }
         }
         "order" => {}
-        _ => {}
+        _ => {
+            if !event_type.is_empty() {
+                debug!("[POLY][USER] Unhandled event type: {}", event_type);
+            }
+        }
     }
 }
 
 async fn handle_trade_message(msg: TradeMessage, tracker: &Arc<PolyUserFillTracker>) {
     let trade_id = msg.id.trim().to_string();
     let ts = msg.timestamp.parse::<u64>().unwrap_or(0);
+
+    info!(
+        "[POLY][USER] WS trade: id={} taker_order={} size={} price={} makers={}",
+        trade_id,
+        msg.taker_order_id.trim(),
+        msg.size,
+        msg.price,
+        msg.maker_orders.len()
+    );
 
     let mut maker_order_ids: HashSet<String> = HashSet::new();
     for maker in msg.maker_orders {
@@ -257,15 +344,21 @@ async fn handle_trade_message(msg: TradeMessage, tracker: &Arc<PolyUserFillTrack
             continue;
         }
         maker_order_ids.insert(order_id.clone());
-        if let (Some(size), Some(price)) = (parse_f64(&maker.matched_amount), parse_f64(&maker.price)) {
-            tracker.record_trade_for_order(&order_id, &trade_id, size, price, ts).await;
+        if let (Some(size), Some(price)) =
+            (parse_f64(&maker.matched_amount), parse_f64(&maker.price))
+        {
+            tracker
+                .record_trade_for_order(&order_id, &trade_id, size, price, ts)
+                .await;
         }
     }
 
     let taker_order_id = msg.taker_order_id.trim();
     if !taker_order_id.is_empty() && !maker_order_ids.contains(taker_order_id) {
         if let (Some(size), Some(price)) = (parse_f64(&msg.size), parse_f64(&msg.price)) {
-            tracker.record_trade_for_order(taker_order_id, &trade_id, size, price, ts).await;
+            tracker
+                .record_trade_for_order(taker_order_id, &trade_id, size, price, ts)
+                .await;
         }
     }
 }

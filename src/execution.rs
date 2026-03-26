@@ -139,6 +139,10 @@ fn exec_max_poly_slippage_cents() -> Option<i64> {
         .map(|v| v.max(0))
 }
 
+fn exec_min_kalshi_depth() -> u16 {
+    std::env::var("EXEC_MIN_KALSHI_DEPTH").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(5)
+}
+
 #[inline(always)]
 fn hedge_qty_from_fill(raw_filled: f64) -> i64 {
     if !raw_filled.is_finite() || raw_filled <= 0.0 {
@@ -677,7 +681,7 @@ impl ExecutionEngine {
         let max_spread_cents: u16 = std::env::var("EXEC_MAX_SPREAD_CENTS")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(0);
+            .unwrap_or(10);
         let failure_cooldown_secs: u64 = std::env::var("EXEC_FAILURE_COOLDOWN_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -889,6 +893,31 @@ impl ExecutionEngine {
                         profit_cents: 0,
                         latency_ns: latency_to_exec,
                         error: Some("FILLRATE_FILTER_WIDE_SPREAD"),
+                    });
+                }
+                let dynamic_spread_limit = if max_contracts > 40 { 6 } else if max_contracts > 20 { 8 } else { max_spread_cents };
+                if worst_spread > dynamic_spread_limit {
+                    let log_detail = self.should_log_detail(market_id).await;
+                    if log_detail {
+                        if order_debug {
+                            info!(
+                                "[EXEC][FILLRATE] Skip dynamic spread: worst_spread={}c > dynamic_max={}c (poly={}c, kalshi={}c, pair={}, type={:?}, contracts={})",
+                                worst_spread, dynamic_spread_limit, poly_spread, kalshi_spread, pair.description, req.arb_type, max_contracts
+                            );
+                        } else {
+                            info!(
+                                "[EXEC] Skip filter: {} reason=dynamic_wide_spread spread={} dynamic_max={}",
+                                pair.description, worst_spread, dynamic_spread_limit
+                            );
+                        }
+                    }
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: latency_to_exec,
+                        error: Some("FILLRATE_FILTER_DYNAMIC_WIDE_SPREAD"),
                     });
                 }
             }
@@ -1489,6 +1518,8 @@ Type: {:?}",
             _ => return Err(anyhow!("unsupported arb_type for snapshot")),
         };
 
+        let min_depth = exec_min_kalshi_depth();
+        if kalshi_size < min_depth { return Err(anyhow!("kalshi_min_depth")); }
         if kalshi_size < contracts as u16 {
             return Err(anyhow!("kalshi_liquidity"));
         }
@@ -1786,7 +1817,10 @@ ArbType::PolyYesKalshiNo => {
             let unwind_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
                 .ok()
                 .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(5);
+                .unwrap_or_else(|| {
+                    warn!("[EXEC] EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE not set, defaulting to 5c");
+                    5
+                });
             let unwind_limit = (entry_cost - unwind_max_slippage).clamp(1, 99);
             warn!(
                 "[EXEC][KALSHI-FIRST] ⚠️ Selling {} {} @{}c to unwind (entry={}c, sell was @{}c)",
@@ -2122,7 +2156,10 @@ ArbType::PolyYesKalshiNo => {
                 let ws_bid = confirmed.kalshi_best_bid;
                 let drift = (ws_bid - rest_bid).abs();
 
-                if rest_bid > 0 && rest_bid < confirmed.kalshi_sell_limit {
+                if rest_bid == 0 {
+                    warn!("[EXEC] REST verify ABORT: Kalshi {} REST bid=0c (no orderbook) vs WS={}c — aborting trade", confirmed.kalshi_sell_side, ws_bid);
+                    return Ok((0, 0, 0, 0, String::new(), String::new(), 0.0, 0.0));
+                } else if rest_bid < confirmed.kalshi_sell_limit {
                     warn!(
                         "[EXEC] REST verify ABORT: Kalshi {} REST bid={}c < required={}c (WS had {}c, drift={}c) — WS was stale!",
                         confirmed.kalshi_sell_side, rest_bid, confirmed.kalshi_sell_limit, ws_bid, drift
@@ -2300,7 +2337,10 @@ ArbType::PolyYesKalshiNo => {
         .map(|v| v == "1" || v.to_lowercase() == "true")
         .unwrap_or(true);
     let hedge_retry_min_profit: i64 = std::env::var("EXEC_HEDGE_RETRY_MIN_PROFIT")
-        .ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-2); // allow up to 2c loss per contract
+        .ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or_else(|| {
+            warn!("[EXEC] EXEC_HEDGE_RETRY_MIN_PROFIT not set, defaulting to -2 (allows loss-taking hedges)");
+            -2
+        }); // allow up to 2c loss per contract
 
     // Retry limit = break-even limit relaxed by hedge_retry_min_profit (negative = allow loss)
     let hedge_retry_limit = (kalshi_dynamic_limit + hedge_retry_min_profit).clamp(1, 99);
@@ -2382,10 +2422,13 @@ ArbType::PolyYesKalshiNo => {
     let (recon_filled, recon_cost, recon_exact) = self
         .reconcile_poly_for_reporting(fill_for_reconcile.clone(), poly_filled, poly_cost)
         .await;
-        let sell_qty_exact = recon_exact
-            .or_else(|| if poly_filled_exact_raw > 0.0 { Some(poly_filled_exact_raw) } else { None })
-            .unwrap_or(recon_filled as f64)
-            .max(0.0);
+        let sell_qty_exact = if poly_filled_exact_raw > 0.0 {
+            quantize_poly_sell_size(poly_filled_exact_raw)
+        } else {
+            recon_exact
+                .map(quantize_poly_sell_size)
+                .unwrap_or(recon_filled as f64)
+        }.max(0.0);
 
         let poly_avg_price = if sell_qty_exact > 0.0 {
             (recon_cost as f64 / sell_qty_exact).round() as i64
@@ -2428,7 +2471,10 @@ ArbType::PolyYesKalshiNo => {
         let initial_floor_pct: f64 = std::env::var("EXEC_SELL_FLOOR_PCT")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.50)
+            .unwrap_or_else(|| {
+                warn!("[EXEC] EXEC_SELL_FLOOR_PCT not set, defaulting to 0.50 (sells at 50%% of entry)");
+                0.50
+            })
             .clamp(0.10, 0.99);
         // Escalation thresholds (seconds)
         let escalate_1_secs: u64 = std::env::var("EXEC_ESCALATE_1_SECS")
@@ -2447,6 +2493,8 @@ ArbType::PolyYesKalshiNo => {
             );
         }
 
+        info!("[EXEC] Waiting 3s for Poly on-chain settlement before sell-back...");
+        tokio::time::sleep(Duration::from_secs(3)).await;
         while remaining > 0.0001 {
             if sell_start.elapsed() >= Duration::from_secs(sell_timeout_secs) {
                 warn!(
@@ -2518,7 +2566,7 @@ ArbType::PolyYesKalshiNo => {
                 break;
             }
 
-            match self.poly_async.sell_fok(&pair.poly_yes_token, sell_price, sell_size).await {
+            match self.poly_async.sell_fak(&pair.poly_yes_token, sell_price, sell_size).await {
                 Ok(fill) => {
                     let filled = fill.filled_size;
                     if filled > 0.0 {
@@ -2541,7 +2589,7 @@ ArbType::PolyYesKalshiNo => {
                         let settle_secs: u64 = std::env::var("POLY_SETTLE_WAIT_SECS")
                             .ok()
                             .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(2)
+                            .unwrap_or(4)
                             .min(30);
                         warn!(
                             "[EXEC] Sell order balance error (attempt {}), waiting {}s for settlement...",
@@ -2918,7 +2966,10 @@ ArbType::KalshiYesPolyNo => {
             let unwind_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
                 .ok()
                 .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(5);
+                .unwrap_or_else(|| {
+                    warn!("[EXEC] EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE not set, defaulting to 5c");
+                    5
+                });
             let unwind_limit = (entry_cost - unwind_max_slippage).clamp(1, 99);
             warn!(
                 "[EXEC][KALSHI-FIRST] ⚠️ Selling {} {} @{}c to unwind (entry={}c, sell was @{}c)",
@@ -3256,7 +3307,10 @@ ArbType::KalshiYesPolyNo => {
                 let ws_bid = confirmed.kalshi_best_bid;
                 let drift = (ws_bid - rest_bid).abs();
 
-                if rest_bid > 0 && rest_bid < confirmed.kalshi_sell_limit {
+                if rest_bid == 0 {
+                    warn!("[EXEC] REST verify ABORT: Kalshi {} REST bid=0c (no orderbook) vs WS={}c — aborting trade", confirmed.kalshi_sell_side, ws_bid);
+                    return Ok((0, 0, 0, 0, String::new(), String::new(), 0.0, 0.0));
+                } else if rest_bid < confirmed.kalshi_sell_limit {
                     warn!(
                         "[EXEC] REST verify ABORT: Kalshi {} REST bid={}c < required={}c (WS had {}c, drift={}c) — WS was stale!",
                         confirmed.kalshi_sell_side, rest_bid, confirmed.kalshi_sell_limit, ws_bid, drift
@@ -3435,7 +3489,10 @@ ArbType::KalshiYesPolyNo => {
         .map(|v| v == "1" || v.to_lowercase() == "true")
         .unwrap_or(true);
     let hedge_retry_min_profit: i64 = std::env::var("EXEC_HEDGE_RETRY_MIN_PROFIT")
-        .ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-2);
+        .ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or_else(|| {
+            warn!("[EXEC] EXEC_HEDGE_RETRY_MIN_PROFIT not set, defaulting to -2 (allows loss-taking hedges)");
+            -2
+        });
 
     let hedge_retry_limit = (kalshi_dynamic_limit + hedge_retry_min_profit).clamp(1, 99);
 
@@ -3514,10 +3571,13 @@ ArbType::KalshiYesPolyNo => {
     let (recon_filled, recon_cost, recon_exact) = self
         .reconcile_poly_for_reporting(fill_for_reconcile.clone(), poly_filled, poly_cost)
         .await;
-        let sell_qty_exact = recon_exact
-            .or_else(|| if poly_filled_exact_raw > 0.0 { Some(poly_filled_exact_raw) } else { None })
-            .unwrap_or(recon_filled as f64)
-            .max(0.0);
+        let sell_qty_exact = if poly_filled_exact_raw > 0.0 {
+            quantize_poly_sell_size(poly_filled_exact_raw)
+        } else {
+            recon_exact
+                .map(quantize_poly_sell_size)
+                .unwrap_or(recon_filled as f64)
+        }.max(0.0);
 
         let poly_avg_price = if sell_qty_exact > 0.0 {
             (recon_cost as f64 / sell_qty_exact).round() as i64
@@ -3562,6 +3622,8 @@ ArbType::KalshiYesPolyNo => {
         let escalate_2_secs: u64 = std::env::var("EXEC_ESCALATE_2_SECS")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(120);
 
+        info!("[EXEC] Waiting 3s for Poly on-chain settlement before sell-back...");
+        tokio::time::sleep(Duration::from_secs(3)).await;
         while remaining > 0.0001 {
             if sell_start.elapsed() >= Duration::from_secs(sell_timeout_secs) {
                 warn!(
@@ -3631,7 +3693,7 @@ ArbType::KalshiYesPolyNo => {
                 break;
             }
 
-            match self.poly_async.sell_fok(&pair.poly_no_token, sell_price, sell_size).await {
+            match self.poly_async.sell_fak(&pair.poly_no_token, sell_price, sell_size).await {
                 Ok(fill) => {
                     let filled = fill.filled_size;
                     if filled > 0.0 {
@@ -3654,7 +3716,7 @@ ArbType::KalshiYesPolyNo => {
                         let settle_secs: u64 = std::env::var("POLY_SETTLE_WAIT_SECS")
                             .ok()
                             .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(2)
+                            .unwrap_or(4)
                             .min(30);
                         warn!(
                             "[EXEC] Sell order balance error (attempt {}), waiting {}s for settlement...",
@@ -4139,6 +4201,13 @@ P&L: {}{}c",
             .unwrap_or(60)
             .max(10)
             .min(3600);
+        let buyback_max_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or_else(|| {
+                warn!("[EXEC] EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE not set, defaulting to 5c");
+                5
+            });
         let start = Instant::now();
 
         while remaining > 0 {
@@ -4177,12 +4246,8 @@ P&L: {}{}c",
             if remaining > 0 {
                 // Walk the price UP by 2¢ to increase fill probability.
                 // Cap max buy-back price to entry + EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE to prevent catastrophic losses.
-                let max_buyback_slippage: i64 = std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
-                    .ok()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(5);
                 let max_limit = if entry_price_cents > 0 {
-                    (entry_price_cents + max_buyback_slippage).min(99)
+                    (entry_price_cents + buyback_max_slippage).min(99)
                 } else {
                     99 // No cap if we don't know entry price
                 };
@@ -4190,7 +4255,7 @@ P&L: {}{}c",
                 if limit_cents >= max_limit && attempt > 3 {
                     warn!(
                         "[EXEC] Kalshi buy-back hit max price cap ({}c, entry={}c + {}c slippage) - {} contracts still open",
-                        max_limit, entry_price_cents, max_buyback_slippage, remaining
+                        max_limit, entry_price_cents, buyback_max_slippage, remaining
                     );
                     break;
                 }
@@ -4347,4 +4412,3 @@ pub async fn run_execution_loop(
 
     info!("[EXEC] Execution engine stopped");
 }
-

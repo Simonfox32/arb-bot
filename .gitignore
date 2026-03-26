@@ -18,3 +18,4 @@ nul
 *.xlsx
 outdated saves/
 logs/
+.codex-scratchpad.md

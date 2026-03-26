@@ -64,6 +64,26 @@ use types::fxhash_str;
 const POLY_CLOB_HOST: &str = "https://clob.polymarket.com";
 /// Polygon chain ID
 const POLYGON_CHAIN_ID: u64 = 137;
+/// Maximum delay between WebSocket reconnect attempts.
+const WS_MAX_RECONNECT_BACKOFF_SECS: u64 = 60;
+/// Connection lifetime that resets reconnect backoff.
+const WS_RECONNECT_RESET_AFTER_SECS: u64 = 30;
+
+fn ws_initial_backoff_secs() -> u64 {
+    WS_RECONNECT_DELAY_SECS.max(2)
+}
+
+fn ws_reconnect_jitter_secs() -> u64 {
+    rand::random::<u64>() % 3
+}
+
+fn ws_next_backoff_secs(current_backoff: u64, connected_for: std::time::Duration) -> u64 {
+    if connected_for > std::time::Duration::from_secs(WS_RECONNECT_RESET_AFTER_SECS) {
+        ws_initial_backoff_secs()
+    } else {
+        (current_backoff * 2).min(WS_MAX_RECONNECT_BACKOFF_SECS)
+    }
+}
 
 fn init_btc_router(state: &GlobalState) -> Option<u16> {
     for (idx, market) in state.markets.iter().take(state.market_count()).enumerate() {
@@ -367,7 +387,12 @@ async fn main() -> Result<()> {
         });
     }
 
-    let poly_async = Arc::new(SharedAsyncClient::new(poly_async_client, prepared_creds, POLYGON_CHAIN_ID));
+    let mut poly_async =
+        SharedAsyncClient::new(poly_async_client, prepared_creds, POLYGON_CHAIN_ID);
+    if let Some(ref tracker) = poly_user_fills {
+        poly_async.set_fill_tracker(tracker.clone());
+    }
+    let poly_async = Arc::new(poly_async);
 
     // Load neg_risk cache from Python script output
     match poly_async.load_cache(".clob_market_cache.json") {
@@ -481,22 +506,47 @@ async fn main() -> Result<()> {
         let kalshi_state = state.clone();
         let kalshi_tx = dummy_tx.clone();
         tokio::spawn(async move {
+            let mut backoff = ws_initial_backoff_secs();
             loop {
-                if let Err(e) = kalshi::run_ws(&kalshi_ws_config, kalshi_state.clone(), kalshi_tx.clone(), 0, None).await {
-                    error!("[KALSHI] WebSocket disconnected (test mode): {} - reconnecting...", e);
+                let start = std::time::Instant::now();
+                let result =
+                    kalshi::run_ws(&kalshi_ws_config, kalshi_state.clone(), kalshi_tx.clone(), 0, None).await;
+                let connected_for = start.elapsed();
+                if let Err(e) = result {
+                    let sleep_secs = backoff + ws_reconnect_jitter_secs();
+                    error!(
+                        "[KALSHI] WebSocket disconnected (test mode): {} - reconnecting in {}s...",
+                        e,
+                        sleep_secs
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
                 }
-                tokio::time::sleep(tokio::time::Duration::from_secs(WS_RECONNECT_DELAY_SECS)).await;
+                backoff = ws_next_backoff_secs(backoff, connected_for);
             }
         });
 
         let poly_state = state.clone();
         let poly_tx = dummy_tx.clone();
         tokio::spawn(async move {
+            let mut backoff = ws_initial_backoff_secs();
             loop {
-                if let Err(e) = polymarket::run_ws(poly_state.clone(), poly_tx.clone(), 0, None).await {
-                    error!("[POLYMARKET] WebSocket disconnected (test mode): {} - reconnecting...", e);
+                let start = std::time::Instant::now();
+                let result = polymarket::run_ws(poly_state.clone(), poly_tx.clone(), 0, None).await;
+                let connected_for = start.elapsed();
+                if let Err(e) = result {
+                    let sleep_secs = backoff + ws_reconnect_jitter_secs();
+                    error!(
+                        "[POLYMARKET] WebSocket disconnected (test mode): {} - reconnecting in {}s...",
+                        e,
+                        sleep_secs
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
                 }
-                tokio::time::sleep(tokio::time::Duration::from_secs(WS_RECONNECT_DELAY_SECS)).await;
+                backoff = ws_next_backoff_secs(backoff, connected_for);
             }
         });
 
@@ -663,12 +713,31 @@ async fn main() -> Result<()> {
     let kalshi_ws_config = KalshiConfig::from_env()?;
     let kalshi_reload = ws_reload_version.clone();
     let kalshi_handle = tokio::spawn(async move {
+        let mut backoff = ws_initial_backoff_secs();
         loop {
+            let start = std::time::Instant::now();
             let reload = Some(WsReload::new(kalshi_reload.clone()));
-            if let Err(e) = kalshi::run_ws(&kalshi_ws_config, kalshi_state.clone(), kalshi_exec_tx.clone(), kalshi_threshold, reload).await {
-                error!("[KALSHI] WebSocket disconnected: {} - reconnecting...", e);
+            let result = kalshi::run_ws(
+                &kalshi_ws_config,
+                kalshi_state.clone(),
+                kalshi_exec_tx.clone(),
+                kalshi_threshold,
+                reload,
+            )
+            .await;
+            let connected_for = start.elapsed();
+            if let Err(e) = result {
+                let sleep_secs = backoff + ws_reconnect_jitter_secs();
+                error!(
+                    "[KALSHI] WebSocket disconnected: {} - reconnecting in {}s...",
+                    e,
+                    sleep_secs
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(WS_RECONNECT_DELAY_SECS)).await;
+            backoff = ws_next_backoff_secs(backoff, connected_for);
         }
     });
 
@@ -678,12 +747,24 @@ async fn main() -> Result<()> {
     let poly_threshold = threshold_cents;
     let poly_reload = ws_reload_version.clone();
     let poly_handle = tokio::spawn(async move {
+        let mut backoff = ws_initial_backoff_secs();
         loop {
+            let start = std::time::Instant::now();
             let reload = Some(WsReload::new(poly_reload.clone()));
-            if let Err(e) = polymarket::run_ws(poly_state.clone(), poly_exec_tx.clone(), poly_threshold, reload).await {
-                error!("[POLYMARKET] WebSocket disconnected: {} - reconnecting...", e);
+            let result = polymarket::run_ws(poly_state.clone(), poly_exec_tx.clone(), poly_threshold, reload).await;
+            let connected_for = start.elapsed();
+            if let Err(e) = result {
+                let sleep_secs = backoff + ws_reconnect_jitter_secs();
+                error!(
+                    "[POLYMARKET] WebSocket disconnected: {} - reconnecting in {}s...",
+                    e,
+                    sleep_secs
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(WS_RECONNECT_DELAY_SECS)).await;
+            backoff = ws_next_backoff_secs(backoff, connected_for);
         }
     });
 

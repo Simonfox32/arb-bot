@@ -4,6 +4,7 @@
 //! environment variable parsing for the trading system.
 
 use std::collections::HashSet;
+use tracing::info;
 
 /// Kalshi WebSocket URL
 pub const KALSHI_WS_URL: &str = "wss://api.elections.kalshi.com/trade-api/ws/v2";
@@ -92,16 +93,15 @@ pub fn discovery_days_ahead() -> u32 {
 
 /// Whether a league should use Kalshi-first execution ordering.
 /// Configure with EXEC_KALSHI_FIRST_LEAGUES (comma-separated, e.g. "ucl,mls").
-pub fn is_kalshi_first_league(league: &str) -> bool {
-    struct KalshiFirstConfig {
-        all: bool,
-        leagues: HashSet<String>,
-    }
+struct KalshiFirstConfig {
+    all: bool,
+    leagues: HashSet<String>,
+}
 
+fn kalshi_first_config() -> &'static KalshiFirstConfig {
     static CACHED: std::sync::OnceLock<KalshiFirstConfig> = std::sync::OnceLock::new();
-    let cfg = CACHED.get_or_init(|| {
-        let raw = std::env::var("EXEC_KALSHI_FIRST_LEAGUES")
-            .unwrap_or_else(|_| "ucl".to_string());
+    CACHED.get_or_init(|| {
+        let raw = std::env::var("EXEC_KALSHI_FIRST_LEAGUES").unwrap_or_else(|_| "all".to_string());
         let mut leagues = HashSet::new();
         let mut all = false;
         for item in raw.split(',') {
@@ -116,8 +116,27 @@ pub fn is_kalshi_first_league(league: &str) -> bool {
             leagues.insert(league);
         }
         KalshiFirstConfig { all, leagues }
-    });
+    })
+}
 
+fn kalshi_first_leagues_for_log(cfg: &KalshiFirstConfig) -> Vec<String> {
+    let mut leagues: Vec<String> = if cfg.all {
+        vec!["all".to_string()]
+    } else {
+        cfg.leagues.iter().cloned().collect()
+    };
+    leagues.sort();
+    leagues
+}
+
+pub fn log_kalshi_first_leagues() {
+    let cfg = kalshi_first_config();
+    let leagues = kalshi_first_leagues_for_log(cfg);
+    info!("[CONFIG] Kalshi-first leagues: {:?}", leagues);
+}
+
+pub fn is_kalshi_first_league(league: &str) -> bool {
+    let cfg = kalshi_first_config();
     cfg.all || cfg.leagues.contains(&league.to_ascii_lowercase())
 }
 
