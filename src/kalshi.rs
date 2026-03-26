@@ -635,9 +635,14 @@ pub struct KalshiWsMsgBody {
     // Snapshot fields - arrays of [price_cents, quantity]
     pub yes: Option<Vec<Vec<i64>>>,
     pub no: Option<Vec<Vec<i64>>>,
+    // Fixed-point snapshot and array-delta fields - arrays of [price_dollars, quantity_fp]
+    pub yes_dollars_fp: Option<Vec<Vec<String>>>,
+    pub no_dollars_fp: Option<Vec<Vec<String>>>,
     // Delta fields
     pub price: Option<i64>,
     pub delta: Option<i64>,
+    pub price_dollars: Option<String>,
+    pub delta_fp: Option<String>,
     pub side: Option<String>,
 }
 
@@ -706,7 +711,7 @@ pub async fn run_ws(
         id: 1,
         cmd: "subscribe",
         params: SubscribeParams {
-            channels: vec!["orderbook_snapshot", "orderbook_delta"],
+            channels: vec!["orderbook_delta"],
             market_tickers: tickers.clone(),
         },
     };
@@ -819,6 +824,72 @@ pub async fn run_ws(
     Ok(())
 }
 
+#[inline]
+fn parse_dollar_to_cents(s: &str) -> Option<i32> {
+    let dollars: f64 = s.parse().ok()?;
+    if !dollars.is_finite() {
+        return None;
+    }
+
+    let cents = (dollars * 100.0).round();
+    if cents < i32::MIN as f64 || cents > i32::MAX as f64 {
+        return None;
+    }
+
+    Some(cents as i32)
+}
+
+#[inline]
+fn parse_fp_to_int(s: &str) -> Option<i32> {
+    let value: f64 = s.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+
+    let rounded = value.round();
+    if rounded < i32::MIN as f64 || rounded > i32::MAX as f64 {
+        return None;
+    }
+
+    Some(rounded as i32)
+}
+
+#[inline]
+fn apply_fixed_point_levels(side_book: &mut BTreeMap<i32, i32>, levels: &[Vec<String>], is_snapshot: bool) {
+    for level in levels {
+        if level.len() < 2 {
+            continue;
+        }
+
+        let Some(price) = parse_dollar_to_cents(&level[0]) else { continue };
+        let Some(qty) = parse_fp_to_int(&level[1]) else { continue };
+
+        if qty > 0 {
+            side_book.insert(price, qty);
+        } else if !is_snapshot {
+            side_book.remove(&price);
+        }
+    }
+}
+
+#[inline]
+fn apply_legacy_levels(side_book: &mut BTreeMap<i32, i32>, levels: &[Vec<i64>], is_snapshot: bool) {
+    for level in levels {
+        if level.len() < 2 {
+            continue;
+        }
+
+        let price = match i32::try_from(level[0]) { Ok(v) => v, Err(_) => continue };
+        let qty = match i32::try_from(level[1]) { Ok(v) => v, Err(_) => continue };
+
+        if qty > 0 {
+            side_book.insert(price, qty);
+        } else if !is_snapshot {
+            side_book.remove(&price);
+        }
+    }
+}
+
 /// Process Kalshi orderbook snapshot
 #[inline]
 fn process_kalshi_snapshot(
@@ -829,32 +900,16 @@ fn process_kalshi_snapshot(
     book.yes.clear();
     book.no.clear();
 
-    if let Some(levels) = &body.yes {
-        for l in levels {
-            if l.len() >= 2 {
-                let price = l[0];
-                let qty = l[1];
-                let price: i32 = match i32::try_from(price) { Ok(v) => v, Err(_) => continue };
-                let qty: i32 = match i32::try_from(qty) { Ok(v) => v, Err(_) => continue };
-                if qty > 0 {
-                    book.yes.insert(price, qty);
-                }
-            }
-        }
+    if let Some(levels) = &body.yes_dollars_fp {
+        apply_fixed_point_levels(&mut book.yes, levels, true);
+    } else if let Some(levels) = &body.yes {
+        apply_legacy_levels(&mut book.yes, levels, true);
     }
 
-    if let Some(levels) = &body.no {
-        for l in levels {
-            if l.len() >= 2 {
-                let price = l[0];
-                let qty = l[1];
-                let price: i32 = match i32::try_from(price) { Ok(v) => v, Err(_) => continue };
-                let qty: i32 = match i32::try_from(qty) { Ok(v) => v, Err(_) => continue };
-                if qty > 0 {
-                    book.no.insert(price, qty);
-                }
-            }
-        }
+    if let Some(levels) = &body.no_dollars_fp {
+        apply_fixed_point_levels(&mut book.no, levels, true);
+    } else if let Some(levels) = &body.no {
+        apply_legacy_levels(&mut book.no, levels, true);
     }
 
     // Derive asks from best bids.
@@ -957,56 +1012,58 @@ fn process_kalshi_delta(
     body: &KalshiWsMsgBody,
     book: &mut LocalBidBook,
 ) {
-    if let Some(levels) = &body.yes {
-        for l in levels {
-            if l.len() >= 2 {
-                let price = l[0];
-                let qty = l[1];
-                let price: i32 = match i32::try_from(price) { Ok(v) => v, Err(_) => continue };
-                let qty: i32 = match i32::try_from(qty) { Ok(v) => v, Err(_) => continue };
-                if qty > 0 {
-                    book.yes.insert(price, qty);
-                } else {
-                    book.yes.remove(&price);
-                }
-            }
-        }
+    if let Some(levels) = &body.yes_dollars_fp {
+        apply_fixed_point_levels(&mut book.yes, levels, false);
+    } else if let Some(levels) = &body.yes {
+        apply_legacy_levels(&mut book.yes, levels, false);
     }
 
-    if let Some(levels) = &body.no {
-        for l in levels {
-            if l.len() >= 2 {
-                let price = l[0];
-                let qty = l[1];
-                let price: i32 = match i32::try_from(price) { Ok(v) => v, Err(_) => continue };
-                let qty: i32 = match i32::try_from(qty) { Ok(v) => v, Err(_) => continue };
-                if qty > 0 {
-                    book.no.insert(price, qty);
-                } else {
-                    book.no.remove(&price);
-                }
-            }
-        }
+    if let Some(levels) = &body.no_dollars_fp {
+        apply_fixed_point_levels(&mut book.no, levels, false);
+    } else if let Some(levels) = &body.no {
+        apply_legacy_levels(&mut book.no, levels, false);
     }
 
-    if body.yes.is_none() && body.no.is_none() {
-        let (price, delta, side) = match (body.price, body.delta, body.side.as_deref()) {
-            (Some(price), Some(delta), Some(side)) => (price, delta, side),
-            _ => (0, 0, ""),
+    let has_array_payload = body.yes_dollars_fp.is_some()
+        || body.no_dollars_fp.is_some()
+        || body.yes.is_some()
+        || body.no.is_some();
+
+    if !has_array_payload {
+        let parsed_new = match (
+            body.price_dollars.as_deref(),
+            body.delta_fp.as_deref(),
+            body.side.as_deref(),
+        ) {
+            (Some(price), Some(delta), Some(side)) => {
+                match (parse_dollar_to_cents(price), parse_fp_to_int(delta)) {
+                    (Some(price), Some(delta)) => Some((price, delta, side)),
+                    _ => None,
+                }
+            }
+            _ => None,
         };
 
-        if price > 0 && delta != 0 && (side.eq_ignore_ascii_case("yes") || side.eq_ignore_ascii_case("no")) {
-            let price_i32 = match i32::try_from(price) { Ok(v) => v, Err(_) => 0 };
-            let delta_i32 = match i32::try_from(delta) { Ok(v) => v, Err(_) => 0 };
-            if price_i32 > 0 && delta_i32 != 0 {
-                let side_book = if side.eq_ignore_ascii_case("yes") { &mut book.yes } else { &mut book.no };
-                let current = side_book.get(&price_i32).copied().unwrap_or(0);
-                let new_qty = current.saturating_add(delta_i32);
-                if new_qty > 0 {
-                    side_book.insert(price_i32, new_qty);
-                } else {
-                    side_book.remove(&price_i32);
+        let parsed_old = match (body.price, body.delta, body.side.as_deref()) {
+            (Some(price), Some(delta), Some(side)) => {
+                match (i32::try_from(price), i32::try_from(delta)) {
+                    (Ok(price), Ok(delta)) => Some((price, delta, side)),
+                    _ => None,
                 }
+            }
+            _ => None,
+        };
+
+        let (price_i32, delta_i32, side) = parsed_new.or(parsed_old).unwrap_or((0, 0, ""));
+
+        if price_i32 > 0 && delta_i32 != 0 && (side.eq_ignore_ascii_case("yes") || side.eq_ignore_ascii_case("no")) {
+            let side_book = if side.eq_ignore_ascii_case("yes") { &mut book.yes } else { &mut book.no };
+            let current = side_book.get(&price_i32).copied().unwrap_or(0);
+            let new_qty = current.saturating_add(delta_i32);
+            if new_qty > 0 {
+                side_book.insert(price_i32, new_qty);
+            } else {
+                side_book.remove(&price_i32);
             }
         }
     }

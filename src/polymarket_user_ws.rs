@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::time::{interval, timeout, Duration, Instant};
+use tokio::time::{interval, Duration, Instant};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
@@ -207,34 +207,8 @@ async fn run_user_ws_once(creds: PreparedCreds, tracker: Arc<PolyUserFillTracker
 
     let connection_start = Instant::now();
     tracker.reset_trade_count();
-    let mut last_message;
+    let mut last_message = Instant::now();
     let mut last_health_log = connection_start;
-    match timeout(Duration::from_secs(10), read.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => {
-            last_message = Instant::now();
-            handle_user_message(&text, &tracker).await;
-        }
-        Ok(Some(Ok(Message::Ping(data)))) => {
-            let _ = write.send(Message::Pong(data)).await;
-            last_message = Instant::now();
-        }
-        Ok(Some(Ok(Message::Pong(_)))) => {
-            last_message = Instant::now();
-        }
-        Ok(Some(Ok(Message::Close(frame)))) => {
-            warn!("[POLY][USER] Server closed: {:?}", frame);
-            return Ok(());
-        }
-        Ok(Some(Err(e))) => return Err(e.into()),
-        Ok(None) => return Ok(()),
-        Ok(Some(Ok(_))) => {
-            last_message = Instant::now();
-        }
-        Err(_) => {
-            error!("[POLY][USER] No subscription acknowledgment/message within 10s, reconnecting");
-            return Ok(());
-        }
-    }
 
     let mut ping_interval = interval(Duration::from_secs(POLY_PING_INTERVAL_SECS));
 
