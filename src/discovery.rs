@@ -702,6 +702,39 @@ impl DiscoveryClient {
             })
             .collect();
 
+        // Doubleheaders (e.g. KBO) produce two Kalshi events on the same date with
+        // the same teams, but Polymarket slugs carry no time component — pairing
+        // either Kalshi event risks trading the WRONG GAME. Drop all duplicates.
+        let mut date_team_counts: std::collections::HashMap<(String, String, String), u32> =
+            std::collections::HashMap::new();
+        for (parsed, _) in &parsed_events {
+            if let Some(p) = parsed {
+                *date_team_counts
+                    .entry((p.date.clone(), p.team1.clone(), p.team2.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+        let parsed_events: Vec<_> = parsed_events
+            .into_iter()
+            .filter(|(parsed, event)| {
+                if let Some(p) = parsed {
+                    let dup = date_team_counts
+                        .get(&(p.date.clone(), p.team1.clone(), p.team2.clone()))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1;
+                    if dup {
+                        warn!(
+                            "  ⏩ Skipping {} (doubleheader: same date+teams maps to one Poly slug — ambiguous)",
+                            event.event_ticker
+                        );
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
         // Execute market fetches with GLOBAL concurrency limit
         let market_results: Vec<_> = stream::iter(parsed_events)
             .map(|(parsed, event)| {
@@ -722,7 +755,8 @@ impl DiscoveryClient {
             .await;
 
         // Collect all (event, market) pairs
-        let requires_cache_match = matches!(config.poly_prefix, "cbb" | "ncaaf");
+        let requires_cache_match =
+            matches!(config.poly_prefix, "cbb" | "ncaaf" | "wnba" | "kbo" | "fifwc");
         let mut event_markets: Vec<(ParsedKalshiTicker, Arc<KalshiEvent>, KalshiMarket, Option<Vec<String>>)> =
             Vec::with_capacity(market_results.len() * 3);
         for (parsed, event, markets_result) in market_results {
@@ -820,7 +854,7 @@ impl DiscoveryClient {
                         // We choose the market whose suffix matches parsed.team1 (the first team
                         // in the event ticker), and treat YES=team1, NO=team2.
                         if market_type == MarketType::Moneyline
-                            && matches!(config.poly_prefix, "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb")
+                            && matches!(config.poly_prefix, "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb" | "wnba" | "kbo")
                             && !allow_moneyline_multi
                         {
                             if let Some(sfx) = extract_team_suffix(&market.ticker) {
@@ -1133,7 +1167,7 @@ impl DiscoveryClient {
                 // If we incorrectly append a suffix for US sports, Gamma lookups will miss every moneyline.
                 let is_us_moneyline = matches!(
                     poly_prefix,
-                    "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb" | "ufc"
+                    "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb" | "ufc" | "wnba" | "kbo"
                 );
                 if is_us_moneyline {
                     return base;
@@ -1341,7 +1375,14 @@ fn parse_kalshi_event_ticker(ticker: &str) -> Option<ParsedKalshiTicker> {
             return None;
         }
         let date = date_teams[..7].to_uppercase();
-        let teams = &date_teams[7..];
+        let mut teams = &date_teams[7..];
+        // Some series (e.g. KXKBOGAME-26JUN140400SSGSAM) embed a 4-digit start
+        // time between the date and the team codes. Team codes never start with
+        // a digit, so strip leading digits.
+        teams = teams.trim_start_matches(|c: char| c.is_ascii_digit());
+        if teams.len() < 4 {
+            return None;
+        }
         (date, teams)
     };
 

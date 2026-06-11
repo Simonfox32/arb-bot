@@ -332,6 +332,36 @@ pub fn get_league_configs() -> Vec<LeagueConfig> {
             kalshi_series_total: None,
             kalshi_series_btts: None,
         },
+        // 2026-06-11 expansion (see EXPANSION-PROGRESS.md). All start moneyline-only;
+        // team mappings seeded in kalshi_team_cache.json from live API title matching.
+        LeagueConfig {
+            league_code: "wnba",
+            poly_prefix: "wnba",
+            kalshi_series_game: "KXWNBAGAME",
+            kalshi_series_game_extra: &[],
+            kalshi_series_spread: None,
+            kalshi_series_total: None,
+            kalshi_series_btts: None,
+        },
+        LeagueConfig {
+            league_code: "kbo",
+            poly_prefix: "kbo",
+            kalshi_series_game: "KXKBOGAME",
+            kalshi_series_game_extra: &[],
+            kalshi_series_spread: None,
+            kalshi_series_total: None,
+            kalshi_series_btts: None,
+        },
+        // FIFA World Cup 2026: soccer-style 3-way (team1/team2/TIE↔draw), Poly prefix "fifwc"
+        LeagueConfig {
+            league_code: "wc",
+            poly_prefix: "fifwc",
+            kalshi_series_game: "KXWCGAME",
+            kalshi_series_game_extra: &[],
+            kalshi_series_spread: None,
+            kalshi_series_total: None,
+            kalshi_series_btts: None,
+        },
         // Crypto (15-minute BTC up/down)
         LeagueConfig {
             league_code: "btc",
