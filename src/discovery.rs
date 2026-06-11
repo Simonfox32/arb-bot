@@ -1705,4 +1705,28 @@ mod tests {
         assert_eq!(window.poly_slug, "btc-updown-15m-1769814900");
         assert_eq!(window.kalshi_ticker, "KXBTC15M-26JAN301830");
     }
+
+    #[test]
+    fn test_parse_kbo_ticker_strips_embedded_start_time() {
+        // KBO tickers embed a 4-digit start time between date and teams
+        let parsed = parse_kalshi_event_ticker("KXKBOGAME-26JUN140400SSGSAM").unwrap();
+        assert_eq!(parsed.date, "26JUN14");
+        assert_eq!(parsed.team1, "SSG");
+        assert_eq!(parsed.team2, "SAM");
+        // Too few team chars after stripping the time → unparseable, not a panic
+        assert!(parse_kalshi_event_ticker("KXKBOGAME-26JUN140400SS").is_none());
+    }
+
+    #[test]
+    fn test_parse_new_league_tickers() {
+        let parsed = parse_kalshi_event_ticker("KXWNBAGAME-26JUN11CHIIND").unwrap();
+        assert_eq!(parsed.date, "26JUN11");
+        assert_eq!(parsed.team1, "CHI");
+        assert_eq!(parsed.team2, "IND");
+
+        let parsed = parse_kalshi_event_ticker("KXWCGAME-26JUN11MEXRSA").unwrap();
+        assert_eq!(parsed.date, "26JUN11");
+        assert_eq!(parsed.team1, "MEX");
+        assert_eq!(parsed.team2, "RSA");
+    }
 }

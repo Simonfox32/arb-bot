@@ -324,6 +324,12 @@
     "wnba:por": "pdx",
     "wnba:sea": "sea",
     "wnba:tor": "tor",
-    "wnba:wsh": "wsh"
+    "wnba:wsh": "wsh",
+    "fifwc:usa": "usa",
+    "fifwc:bih": "bih",
+    "wnba:conn": "conn",
+    "fifwc:civ": "civ",
+    "wnba:min": "min",
+    "wnba:la": "la"
   }
 }
