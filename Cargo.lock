@@ -2777,6 +2777,7 @@ dependencies = [
  "criterion",
  "dotenvy",
  "ethers",
+ "fs2",
  "futures-util",
  "governor",
  "hex",

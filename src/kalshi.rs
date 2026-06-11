@@ -7,7 +7,6 @@
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::{SinkExt, StreamExt};
-use std::collections::BTreeMap;
 use pkcs1::DecodeRsaPrivateKey;
 use rsa::{
     pss::SigningKey,
@@ -16,18 +15,24 @@ use rsa::{
     RsaPrivateKey,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::{interval, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::{http::Request, Message}};
-use tracing::{error, info, debug, warn};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{http::Request, Message},
+};
+use tracing::{debug, error, info, warn};
 
-use crate::config::{KALSHI_API_BASE, KALSHI_API_DELAY_MS, KALSHI_PING_INTERVAL_SECS, KALSHI_WS_URL};
+use crate::config::{
+    KALSHI_API_BASE, KALSHI_API_DELAY_MS, KALSHI_PING_INTERVAL_SECS, KALSHI_WS_URL,
+};
 use crate::execution::NanoClock;
 use crate::types::{
-    KalshiEventsResponse, KalshiMarketsResponse, KalshiEvent, KalshiMarket,
-    GlobalState, FastExecutionRequest, ArbType, PriceCents, SizeCents, WsReload, fxhash_str,
+    fxhash_str, ArbType, FastExecutionRequest, GlobalState, KalshiEvent, KalshiEventsResponse,
+    KalshiMarket, KalshiMarketsResponse, PriceCents, SizeCents, WsReload,
 };
 
 fn order_debug_enabled() -> bool {
@@ -65,9 +70,9 @@ struct LocalBidBook {
 
 // === Order Types ===
 
+use arrayvec::ArrayString;
 use std::borrow::Cow;
 use std::fmt::Write;
-use arrayvec::ArrayString;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct KalshiOrderRequest<'a> {
@@ -90,7 +95,13 @@ pub struct KalshiOrderRequest<'a> {
 
 impl<'a> KalshiOrderRequest<'a> {
     /// Create an IOC (immediate-or-cancel) buy order
-    pub fn ioc_buy(ticker: Cow<'a, str>, side: &'static str, price_cents: i64, count: i64, client_order_id: Cow<'a, str>) -> Self {
+    pub fn ioc_buy(
+        ticker: Cow<'a, str>,
+        side: &'static str,
+        price_cents: i64,
+        count: i64,
+        client_order_id: Cow<'a, str>,
+    ) -> Self {
         let (yes_price, no_price) = if side == "yes" {
             (Some(price_cents), None)
         } else {
@@ -112,7 +123,13 @@ impl<'a> KalshiOrderRequest<'a> {
     }
 
     /// Create an IOC (immediate-or-cancel) sell order
-    pub fn ioc_sell(ticker: Cow<'a, str>, side: &'static str, price_cents: i64, count: i64, client_order_id: Cow<'a, str>) -> Self {
+    pub fn ioc_sell(
+        ticker: Cow<'a, str>,
+        side: &'static str,
+        price_cents: i64,
+        count: i64,
+        client_order_id: Cow<'a, str>,
+    ) -> Self {
         let (yes_price, no_price) = if side == "yes" {
             (Some(price_cents), None)
         } else {
@@ -134,7 +151,12 @@ impl<'a> KalshiOrderRequest<'a> {
     }
 
     /// Create a market sell order (IOC at worst price since Kalshi requires a price field)
-    pub fn market_sell(ticker: Cow<'a, str>, side: &'static str, count: i64, client_order_id: Cow<'a, str>) -> Self {
+    pub fn market_sell(
+        ticker: Cow<'a, str>,
+        side: &'static str,
+        count: i64,
+        client_order_id: Cow<'a, str>,
+    ) -> Self {
         // Kalshi rejects order_type="market" with no price. Use IOC at 1c (worst sell price)
         // to simulate a market sell that sweeps all available bids.
         let (yes_price, no_price) = if side == "yes" {
@@ -158,7 +180,12 @@ impl<'a> KalshiOrderRequest<'a> {
     }
 
     /// Create a market buy order (IOC at worst price since Kalshi requires a price field)
-    pub fn market_buy(ticker: Cow<'a, str>, side: &'static str, count: i64, client_order_id: Cow<'a, str>) -> Self {
+    pub fn market_buy(
+        ticker: Cow<'a, str>,
+        side: &'static str,
+        count: i64,
+        client_order_id: Cow<'a, str>,
+    ) -> Self {
         // Kalshi rejects order_type="market" with no price. Use IOC at 99c (worst buy price)
         // to simulate a market buy that sweeps all available asks.
         let (yes_price, no_price) = if side == "yes" {
@@ -190,7 +217,7 @@ pub struct KalshiOrderResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct KalshiOrderDetails {
     pub order_id: String,
-    pub status: String,        // "resting", "canceled", "executed", "pending"
+    pub status: String, // "resting", "canceled", "executed", "pending"
     #[serde(default)]
     pub remaining_count: Option<i64>,
     #[serde(default)]
@@ -256,7 +283,10 @@ impl KalshiConfig {
             .to_owned();
         let private_key = RsaPrivateKey::from_pkcs1_pem(&private_key_pem)
             .context("Failed to parse private key PEM")?;
-        Ok(Self { api_key_id, private_key })
+        Ok(Self {
+            api_key_id,
+            private_key,
+        })
     }
 
     pub fn sign(&self, message: &str) -> Result<String> {
@@ -264,7 +294,10 @@ impl KalshiConfig {
         let signing_key = SigningKey::<Sha256>::new(self.private_key.clone());
         let signature = signing_key.sign_with_rng(&mut rand::thread_rng(), message.as_bytes());
         let sig_b64 = BASE64.encode(signature.to_bytes());
-        tracing::debug!("[KALSHI-DEBUG] Signature (first 50 chars): {}...", &sig_b64[..50.min(sig_b64.len())]);
+        tracing::debug!(
+            "[KALSHI-DEBUG] Signature (first 50 chars): {}...",
+            &sig_b64[..50.min(sig_b64.len())]
+        );
         Ok(sig_b64)
     }
 }
@@ -298,12 +331,15 @@ impl KalshiApiClient {
     #[inline]
     fn next_order_id() -> ArrayString<24> {
         let counter = ORDER_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let mut buf = ArrayString::<24>::new();
         let _ = write!(&mut buf, "a{}{}", ts, counter);
         buf
     }
-    
+
     /// Generic authenticated GET request with retry on rate limit
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let mut retries = 0;
@@ -317,19 +353,22 @@ impl KalshiApiClient {
                 .as_millis() as u64;
             // Kalshi signature uses FULL path including /trade-api/v2 prefix
             let full_path = format!("/trade-api/v2{}", path);
-            let signature = self.config.sign(&format!("{}GET{}", timestamp_ms, full_path))?;
-            
-            let resp = self.http
+            let signature = self
+                .config
+                .sign(&format!("{}GET{}", timestamp_ms, full_path))?;
+
+            let resp = self
+                .http
                 .get(&url)
                 .header("KALSHI-ACCESS-KEY", &self.config.api_key_id)
                 .header("KALSHI-ACCESS-SIGNATURE", &signature)
                 .header("KALSHI-ACCESS-TIMESTAMP", timestamp_ms.to_string())
                 .send()
                 .await?;
-            
+
             let status = resp.status();
-        debug!("[KALSHI][REST] <- status={}", status);
-            
+            debug!("[KALSHI][REST] <- status={}", status);
+
             // Handle rate limit with exponential backoff
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 retries += 1;
@@ -337,28 +376,31 @@ impl KalshiApiClient {
                     anyhow::bail!("Kalshi API rate limited after {} retries", MAX_RETRIES);
                 }
                 let backoff_ms = 2000 * (1 << retries); // 4s, 8s, 16s, 32s, 64s
-                info!("[KALSHI] Rate limited, backing off {}ms (retry {}/{})", 
-                       backoff_ms, retries, MAX_RETRIES);
+                info!(
+                    "[KALSHI] Rate limited, backing off {}ms (retry {}/{})",
+                    backoff_ms, retries, MAX_RETRIES
+                );
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 continue;
             }
-            
+
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 anyhow::bail!("Kalshi API error {}: {}", status, body);
             }
-            
+
             let body_txt = resp.text().await?;
             if order_debug_enabled() {
                 debug!("[KALSHI][REST] body={}", body_txt);
             }
-let data: T = serde_json::from_str(&body_txt)
-                .map_err(|e| anyhow::anyhow!("Kalshi JSON parse error: {} | body={}", e, body_txt))?;
+            let data: T = serde_json::from_str(&body_txt).map_err(|e| {
+                anyhow::anyhow!("Kalshi JSON parse error: {} | body={}", e, body_txt)
+            })?;
             tokio::time::sleep(Duration::from_millis(KALSHI_API_DELAY_MS)).await;
             return Ok(data);
         }
     }
-    
+
     pub async fn get_events(&self, series_ticker: &str, limit: u32) -> Result<Vec<KalshiEvent>> {
         let mut all_events: Vec<KalshiEvent> = Vec::new();
         let mut cursor: Option<String> = None;
@@ -376,9 +418,13 @@ let data: T = serde_json::from_str(&body_txt)
             }
 
             let resp: KalshiEventsResponse = self.get(&path).await?;
-            let next_cursor = resp
-                .next_cursor()
-                .and_then(|c| if c.is_empty() { None } else { Some(c.to_string()) });
+            let next_cursor = resp.next_cursor().and_then(|c| {
+                if c.is_empty() {
+                    None
+                } else {
+                    Some(c.to_string())
+                }
+            });
             all_events.extend(resp.events);
             if next_cursor.is_none() {
                 break;
@@ -395,16 +441,19 @@ let data: T = serde_json::from_str(&body_txt)
 
         Ok(all_events)
     }
-    
+
     pub async fn get_markets(&self, event_ticker: &str) -> Result<Vec<KalshiMarket>> {
         let path = format!("/markets?event_ticker={}&status=open", event_ticker);
         let resp: KalshiMarketsResponse = self.get(&path).await?;
         Ok(resp.markets)
     }
 
-
     /// Generic authenticated POST request
-    async fn post<T: serde::de::DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
+    async fn post<T: serde::de::DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
         let url = format!("{}{}", KALSHI_API_BASE, path);
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -415,10 +464,19 @@ let data: T = serde_json::from_str(&body_txt)
         let msg = format!("{}POST{}", timestamp_ms, full_path);
         let signature = self.config.sign(&msg)?;
         // --- DEBUG: log Kalshi REST request details (do not log secret key) ---
-        let body_json = serde_json::to_string(body).unwrap_or_else(|_| "<non-serializable>".to_string());
-        debug!("[KALSHI][REST] POST {} ts_ms={} full_path={} sig_prefix={} body={}", url, timestamp_ms, full_path, &signature.chars().take(12).collect::<String>(), body_json);
+        let body_json =
+            serde_json::to_string(body).unwrap_or_else(|_| "<non-serializable>".to_string());
+        debug!(
+            "[KALSHI][REST] POST {} ts_ms={} full_path={} sig_prefix={} body={}",
+            url,
+            timestamp_ms,
+            full_path,
+            &signature.chars().take(12).collect::<String>(),
+            body_json
+        );
 
-        let resp = self.http
+        let resp = self
+            .http
             .post(&url)
             .header("KALSHI-ACCESS-KEY", &self.config.api_key_id)
             .header("KALSHI-ACCESS-SIGNATURE", &signature)
@@ -435,27 +493,30 @@ let data: T = serde_json::from_str(&body_txt)
             let body = resp.text().await.unwrap_or_default();
             anyhow::bail!("Kalshi API error {}: {}", status, body);
         }
-        
+
         let body_txt = resp.text().await?;
-            if order_debug_enabled() {
-                debug!("[KALSHI][REST] body={}", body_txt);
-            }
-let data: T = serde_json::from_str(&body_txt)
-                .map_err(|e| anyhow::anyhow!("Kalshi JSON parse error: {} | body={}", e, body_txt))?;
+        if order_debug_enabled() {
+            debug!("[KALSHI][REST] body={}", body_txt);
+        }
+        let data: T = serde_json::from_str(&body_txt)
+            .map_err(|e| anyhow::anyhow!("Kalshi JSON parse error: {} | body={}", e, body_txt))?;
         Ok(data)
     }
-    
+
     /// Create an order on Kalshi
-    pub async fn create_order(&self, order: &KalshiOrderRequest<'_>) -> Result<KalshiOrderResponse> {
+    pub async fn create_order(
+        &self,
+        order: &KalshiOrderRequest<'_>,
+    ) -> Result<KalshiOrderResponse> {
         let path = "/portfolio/orders";
         self.post(path, order).await
     }
-    
+
     /// Create an IOC buy order (convenience method)
     pub async fn buy_ioc(
         &self,
         ticker: &str,
-        side: &str,  // "yes" or "no"
+        side: &str, // "yes" or "no"
         price_cents: i64,
         count: i64,
     ) -> Result<KalshiOrderResponse> {
@@ -470,19 +531,37 @@ let data: T = serde_json::from_str(&body_txt)
             side_static,
             price_cents,
             count,
-            Cow::Borrowed(&order_id)
+            Cow::Borrowed(&order_id),
         );
         if order_debug_enabled() {
-            info!("[KALSHI] IOC {} {} @{}¢ x{}", side, ticker, price_cents, count);
+            info!(
+                "[KALSHI] IOC {} {} @{}¢ x{}",
+                side, ticker, price_cents, count
+            );
         } else {
-            debug!("[KALSHI] IOC {} {} @{}¢ x{}", side, ticker, price_cents, count);
+            debug!(
+                "[KALSHI] IOC {} {} @{}¢ x{}",
+                side, ticker, price_cents, count
+            );
         }
 
         let resp = self.create_order(&order).await?;
         if order_debug_enabled() {
-            info!("[KALSHI] BUY_IOC result: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            info!(
+                "[KALSHI] BUY_IOC result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         } else {
-            debug!("[KALSHI] BUY_IOC result: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            debug!(
+                "[KALSHI] BUY_IOC result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         }
         Ok(resp)
     }
@@ -505,19 +584,37 @@ let data: T = serde_json::from_str(&body_txt)
             side_static,
             price_cents,
             count,
-            Cow::Borrowed(&order_id)
+            Cow::Borrowed(&order_id),
         );
         if order_debug_enabled() {
-            info!("[KALSHI] SELL_IOC {} {} @{}¢ x{} (order_id={})", side, ticker, price_cents, count, order_id);
+            info!(
+                "[KALSHI] SELL_IOC {} {} @{}¢ x{} (order_id={})",
+                side, ticker, price_cents, count, order_id
+            );
         } else {
-            debug!("[KALSHI] SELL_IOC {} {} @{}¢ x{} (order_id={})", side, ticker, price_cents, count, order_id);
+            debug!(
+                "[KALSHI] SELL_IOC {} {} @{}¢ x{} (order_id={})",
+                side, ticker, price_cents, count, order_id
+            );
         }
 
         let resp = self.create_order(&order).await?;
         if order_debug_enabled() {
-            info!("[KALSHI] SELL_IOC result: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            info!(
+                "[KALSHI] SELL_IOC result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         } else {
-            debug!("[KALSHI] SELL_IOC result: status={} filled={} remaining={:?} order_id={}", resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            debug!(
+                "[KALSHI] SELL_IOC result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         }
         Ok(resp)
     }
@@ -526,7 +623,7 @@ let data: T = serde_json::from_str(&body_txt)
     pub async fn sell_market(
         &self,
         ticker: &str,
-        side: &str,  // "yes" or "no"
+        side: &str, // "yes" or "no"
         count: i64,
     ) -> Result<KalshiOrderResponse> {
         debug_assert!(!ticker.is_empty(), "ticker must not be empty");
@@ -541,18 +638,34 @@ let data: T = serde_json::from_str(&body_txt)
             Cow::Borrowed(&order_id),
         );
         if order_debug_enabled() {
-            info!("[KALSHI] SELL_MKT {} x{} (order_id={})", side, count, order_id);
+            info!(
+                "[KALSHI] SELL_MKT {} x{} (order_id={})",
+                side, count, order_id
+            );
         } else {
-            debug!("[KALSHI] SELL_MKT {} x{} (order_id={})", side, count, order_id);
+            debug!(
+                "[KALSHI] SELL_MKT {} x{} (order_id={})",
+                side, count, order_id
+            );
         }
 
         let resp = self.create_order(&order).await?;
         if order_debug_enabled() {
-            info!("[KALSHI] SELL_MKT result: status={} filled={} remaining={:?} order_id={}",
-                  resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            info!(
+                "[KALSHI] SELL_MKT result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         } else {
-            debug!("[KALSHI] SELL_MKT result: status={} filled={} remaining={:?} order_id={}",
-                   resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            debug!(
+                "[KALSHI] SELL_MKT result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         }
         Ok(resp)
     }
@@ -561,7 +674,7 @@ let data: T = serde_json::from_str(&body_txt)
     pub async fn buy_market(
         &self,
         ticker: &str,
-        side: &str,  // "yes" or "no"
+        side: &str, // "yes" or "no"
         count: i64,
     ) -> Result<KalshiOrderResponse> {
         debug_assert!(!ticker.is_empty(), "ticker must not be empty");
@@ -576,44 +689,88 @@ let data: T = serde_json::from_str(&body_txt)
             Cow::Borrowed(&order_id),
         );
         if order_debug_enabled() {
-            info!("[KALSHI] BUY_MKT {} x{} (order_id={})", side, count, order_id);
+            info!(
+                "[KALSHI] BUY_MKT {} x{} (order_id={})",
+                side, count, order_id
+            );
         } else {
-            debug!("[KALSHI] BUY_MKT {} x{} (order_id={})", side, count, order_id);
+            debug!(
+                "[KALSHI] BUY_MKT {} x{} (order_id={})",
+                side, count, order_id
+            );
         }
 
         let resp = self.create_order(&order).await?;
         if order_debug_enabled() {
-            info!("[KALSHI] BUY_MKT result: status={} filled={} remaining={:?} order_id={}",
-                  resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            info!(
+                "[KALSHI] BUY_MKT result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         } else {
-            debug!("[KALSHI] BUY_MKT result: status={} filled={} remaining={:?} order_id={}",
-                   resp.order.status, resp.order.filled_count(), resp.order.remaining_count, resp.order.order_id);
+            debug!(
+                "[KALSHI] BUY_MKT result: status={} filled={} remaining={:?} order_id={}",
+                resp.order.status,
+                resp.order.filled_count(),
+                resp.order.remaining_count,
+                resp.order.order_id
+            );
         }
         Ok(resp)
     }
+    /// Fetch available account balance in cents from GET /portfolio/balance.
+    /// Kalshi reports `balance` in cents (collateral not tied up in resting orders/positions).
+    pub async fn get_balance_cents(&self) -> Result<i64> {
+        let resp: serde_json::Value = self.get("/portfolio/balance").await?;
+        resp.get("balance")
+            .and_then(|b| b.as_i64())
+            .ok_or_else(|| anyhow::anyhow!("Kalshi balance response missing 'balance': {}", resp))
+    }
+
     /// Fetch orderbook from REST API to verify WS state is current.
     /// Returns (best_yes_bid, best_no_bid) in cents, or (0,0) if unavailable.
     pub async fn get_orderbook_bids(&self, ticker: &str) -> Result<(i64, i64)> {
         let path = format!("/markets/{}/orderbook?depth=1", ticker);
         let resp: serde_json::Value = self.get(&path).await?;
-
-        let yes_bids = resp.get("orderbook")
-            .and_then(|ob| ob.get("yes"))
-            .and_then(|y| y.as_array());
-        let no_bids = resp.get("orderbook")
-            .and_then(|ob| ob.get("no"))
-            .and_then(|n| n.as_array());
-
-        // Each side is array of [price, qty] — last element is best bid (highest)
-        let best_yes_bid = yes_bids
-            .and_then(|arr| arr.last())
-            .and_then(|lvl| lvl.get(0))
-            .and_then(|p| p.as_i64())
+        let best_yes_bid = resp
+            .get("orderbook")
+            .and_then(|ob| {
+                ob.get("yes_dollars_fp")
+                    .and_then(|y| y.as_array())
+                    .and_then(|arr| arr.last())
+                    .and_then(|lvl| lvl.get(0))
+                    .and_then(|p| p.as_str())
+                    .and_then(parse_dollar_to_cents)
+                    .map(i64::from)
+                    .or_else(|| {
+                        ob.get("yes")
+                            .and_then(|y| y.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|lvl| lvl.get(0))
+                            .and_then(|p| p.as_i64())
+                    })
+            })
             .unwrap_or(0);
-        let best_no_bid = no_bids
-            .and_then(|arr| arr.last())
-            .and_then(|lvl| lvl.get(0))
-            .and_then(|p| p.as_i64())
+        let best_no_bid = resp
+            .get("orderbook")
+            .and_then(|ob| {
+                ob.get("no_dollars_fp")
+                    .and_then(|n| n.as_array())
+                    .and_then(|arr| arr.last())
+                    .and_then(|lvl| lvl.get(0))
+                    .and_then(|p| p.as_str())
+                    .and_then(parse_dollar_to_cents)
+                    .map(i64::from)
+                    .or_else(|| {
+                        ob.get("no")
+                            .and_then(|n| n.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|lvl| lvl.get(0))
+                            .and_then(|p| p.as_i64())
+                    })
+            })
             .unwrap_or(0);
 
         Ok((best_yes_bid, best_no_bid))
@@ -671,7 +828,9 @@ pub async fn run_ws(
     threshold_cents: PriceCents,
     reload: Option<WsReload>,
 ) -> Result<()> {
-    let tickers: Vec<String> = state.markets.iter()
+    let tickers: Vec<String> = state
+        .markets
+        .iter()
         .take(state.market_count())
         .filter_map(|m| m.pair().map(|p| p.kalshi_market_ticker.to_string()))
         .collect();
@@ -698,10 +857,15 @@ pub async fn run_ws(
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
         .body(())?;
 
-    let (ws_stream, _) = connect_async(request).await.context("Failed to connect to Kalshi")?;
+    let (ws_stream, _) = connect_async(request)
+        .await
+        .context("Failed to connect to Kalshi")?;
     info!("[KALSHI] Connected");
 
     let (mut write, mut read) = ws_stream.split();
@@ -716,9 +880,14 @@ pub async fn run_ws(
         },
     };
 
-    write.send(Message::Text(serde_json::to_string(&subscribe_msg)?)).await?;
+    write
+        .send(Message::Text(serde_json::to_string(&subscribe_msg)?))
+        .await?;
     info!("[KALSHI] Subscribed to {} markets", tickers.len());
-    debug!("[KALSHI] Market tickers: {:?}", &tickers[..tickers.len().min(5)]);
+    debug!(
+        "[KALSHI] Market tickers: {:?}",
+        &tickers[..tickers.len().min(5)]
+    );
 
     let clock = NanoClock::new();
 
@@ -855,14 +1024,22 @@ fn parse_fp_to_int(s: &str) -> Option<i32> {
 }
 
 #[inline]
-fn apply_fixed_point_levels(side_book: &mut BTreeMap<i32, i32>, levels: &[Vec<String>], is_snapshot: bool) {
+fn apply_fixed_point_levels(
+    side_book: &mut BTreeMap<i32, i32>,
+    levels: &[Vec<String>],
+    is_snapshot: bool,
+) {
     for level in levels {
         if level.len() < 2 {
             continue;
         }
 
-        let Some(price) = parse_dollar_to_cents(&level[0]) else { continue };
-        let Some(qty) = parse_fp_to_int(&level[1]) else { continue };
+        let Some(price) = parse_dollar_to_cents(&level[0]) else {
+            continue;
+        };
+        let Some(qty) = parse_fp_to_int(&level[1]) else {
+            continue;
+        };
 
         if qty > 0 {
             side_book.insert(price, qty);
@@ -879,8 +1056,14 @@ fn apply_legacy_levels(side_book: &mut BTreeMap<i32, i32>, levels: &[Vec<i64>], 
             continue;
         }
 
-        let price = match i32::try_from(level[0]) { Ok(v) => v, Err(_) => continue };
-        let qty = match i32::try_from(level[1]) { Ok(v) => v, Err(_) => continue };
+        let price = match i32::try_from(level[0]) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let qty = match i32::try_from(level[1]) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
 
         if qty > 0 {
             side_book.insert(price, qty);
@@ -913,7 +1096,10 @@ fn process_kalshi_snapshot(
     }
 
     // Derive asks from best bids.
-    let (no_ask, no_size) = book.yes.iter().next_back()
+    let (no_ask, no_size) = book
+        .yes
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let ask = (100 - price) as PriceCents;
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
@@ -921,7 +1107,10 @@ fn process_kalshi_snapshot(
         })
         .unwrap_or((0, 0));
 
-    let (yes_ask, yes_size) = book.no.iter().next_back()
+    let (yes_ask, yes_size) = book
+        .no
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let ask = (100 - price) as PriceCents;
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
@@ -931,19 +1120,27 @@ fn process_kalshi_snapshot(
 
     market.kalshi.store(yes_ask, no_ask, yes_size, no_size);
 
-    let (yes_bid, yes_bid_size) = book.yes.iter().next_back()
+    let (yes_bid, yes_bid_size) = book
+        .yes
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
             (price as PriceCents, size)
         })
         .unwrap_or((0, 0));
-    let (no_bid, no_bid_size) = book.no.iter().next_back()
+    let (no_bid, no_bid_size) = book
+        .no
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
             (price as PriceCents, size)
         })
         .unwrap_or((0, 0));
-    market.kalshi.store_bids(yes_bid, no_bid, yes_bid_size, no_bid_size);
+    market
+        .kalshi
+        .store_bids(yes_bid, no_bid, yes_bid_size, no_bid_size);
 
     // Calculate depth metrics for YES side (from NO bids since we sell NO to get YES exposure)
     // Best bid for NO = highest price, depth within X cents means lower prices
@@ -1056,8 +1253,15 @@ fn process_kalshi_delta(
 
         let (price_i32, delta_i32, side) = parsed_new.or(parsed_old).unwrap_or((0, 0, ""));
 
-        if price_i32 > 0 && delta_i32 != 0 && (side.eq_ignore_ascii_case("yes") || side.eq_ignore_ascii_case("no")) {
-            let side_book = if side.eq_ignore_ascii_case("yes") { &mut book.yes } else { &mut book.no };
+        if price_i32 > 0
+            && delta_i32 != 0
+            && (side.eq_ignore_ascii_case("yes") || side.eq_ignore_ascii_case("no"))
+        {
+            let side_book = if side.eq_ignore_ascii_case("yes") {
+                &mut book.yes
+            } else {
+                &mut book.no
+            };
             let current = side_book.get(&price_i32).copied().unwrap_or(0);
             let new_qty = current.saturating_add(delta_i32);
             if new_qty > 0 {
@@ -1068,7 +1272,10 @@ fn process_kalshi_delta(
         }
     }
 
-    let (no_ask, no_size) = book.yes.iter().next_back()
+    let (no_ask, no_size) = book
+        .yes
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let ask = (100 - price) as PriceCents;
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
@@ -1076,7 +1283,10 @@ fn process_kalshi_delta(
         })
         .unwrap_or((0, 0));
 
-    let (yes_ask, yes_size) = book.no.iter().next_back()
+    let (yes_ask, yes_size) = book
+        .no
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let ask = (100 - price) as PriceCents;
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
@@ -1086,19 +1296,27 @@ fn process_kalshi_delta(
 
     market.kalshi.store(yes_ask, no_ask, yes_size, no_size);
 
-    let (yes_bid, yes_bid_size) = book.yes.iter().next_back()
+    let (yes_bid, yes_bid_size) = book
+        .yes
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
             (price as PriceCents, size)
         })
         .unwrap_or((0, 0));
-    let (no_bid, no_bid_size) = book.no.iter().next_back()
+    let (no_bid, no_bid_size) = book
+        .no
+        .iter()
+        .next_back()
         .map(|(&price, &qty)| {
             let size = (qty as i64).clamp(0, u16::MAX as i64) as SizeCents;
             (price as PriceCents, size)
         })
         .unwrap_or((0, 0));
-    market.kalshi.store_bids(yes_bid, no_bid, yes_bid_size, no_bid_size);
+    market
+        .kalshi
+        .store_bids(yes_bid, no_bid, yes_bid_size, no_bid_size);
 
     // Update depth metrics after delta
     let yes_depth = calc_kalshi_depth(&book.no, no_bid as i32, yes_bid as i32);
@@ -1151,4 +1369,84 @@ async fn send_kalshi_arb_request(
     };
 
     let _ = exec_tx.try_send(req);
+}
+
+#[cfg(test)]
+mod order_request_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    /// Regression: Kalshi rejects orders unless *exactly one* of yes_price/no_price is
+    /// set ("exactly one of yes_price, no_price, ... should be provided"). The old
+    /// priceless market order hit this on every excess-close attempt (Feb 13 logs).
+    #[test]
+    fn every_constructor_sets_exactly_one_price_field() {
+        for side in ["yes", "no"] {
+            let side_static: &'static str = if side == "yes" { "yes" } else { "no" };
+            let orders = [
+                KalshiOrderRequest::ioc_buy(
+                    Cow::Borrowed("T-1"),
+                    side_static,
+                    42,
+                    5,
+                    Cow::Borrowed("id"),
+                ),
+                KalshiOrderRequest::ioc_sell(
+                    Cow::Borrowed("T-1"),
+                    side_static,
+                    42,
+                    5,
+                    Cow::Borrowed("id"),
+                ),
+                KalshiOrderRequest::market_sell(
+                    Cow::Borrowed("T-1"),
+                    side_static,
+                    5,
+                    Cow::Borrowed("id"),
+                ),
+                KalshiOrderRequest::market_buy(
+                    Cow::Borrowed("T-1"),
+                    side_static,
+                    5,
+                    Cow::Borrowed("id"),
+                ),
+            ];
+            for (i, o) in orders.iter().enumerate() {
+                let set = o.yes_price.is_some() as u8 + o.no_price.is_some() as u8;
+                assert_eq!(
+                    set, 1,
+                    "constructor #{} side={} must set exactly one price",
+                    i, side
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn market_orders_are_ioc_limits_at_worst_price() {
+        let sell =
+            KalshiOrderRequest::market_sell(Cow::Borrowed("T-1"), "yes", 5, Cow::Borrowed("id"));
+        assert_eq!(sell.order_type, "limit");
+        assert_eq!(sell.time_in_force, Some("immediate_or_cancel"));
+        assert_eq!(sell.yes_price, Some(1));
+
+        let buy =
+            KalshiOrderRequest::market_buy(Cow::Borrowed("T-1"), "no", 5, Cow::Borrowed("id"));
+        assert_eq!(buy.order_type, "limit");
+        assert_eq!(buy.time_in_force, Some("immediate_or_cancel"));
+        assert_eq!(buy.no_price, Some(99));
+    }
+
+    #[test]
+    fn serialized_order_omits_unset_price() {
+        let req =
+            KalshiOrderRequest::ioc_sell(Cow::Borrowed("T-1"), "no", 30, 2, Cow::Borrowed("id"));
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"no_price\":30"), "json={}", json);
+        assert!(
+            !json.contains("yes_price"),
+            "unset side must be omitted entirely: {}",
+            json
+        );
+    }
 }

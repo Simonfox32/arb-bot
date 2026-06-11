@@ -19,3 +19,9 @@ nul
 outdated saves/
 logs/
 .codex-scratchpad.md
+
+# shadow-mode data (generated)
+shadow_*.jsonl
+*.jsonl.lock
+*.bak-*
+political_markets.json

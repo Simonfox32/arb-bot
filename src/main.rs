@@ -37,28 +37,28 @@ mod polymarket_clob;
 mod polymarket_user_ws;
 mod position_tracker;
 mod preflight_analytics;
-mod ui;
 mod types;
+mod ui;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Local, NaiveTime, TimeZone};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
-use chrono::{DateTime, Local, NaiveTime, TimeZone};
 
 use cache::TeamCache;
 use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use config::{ARB_THRESHOLD, WS_RECONNECT_DELAY_SECS};
 use discovery::DiscoveryClient;
-use execution::{ExecutionEngine, create_execution_channel, run_execution_loop};
-use kalshi::{KalshiConfig, KalshiApiClient};
+use execution::{create_execution_channel, run_execution_loop, ExecutionEngine};
+use kalshi::{KalshiApiClient, KalshiConfig};
 use polymarket_clob::{PolymarketAsyncClient, PreparedCreds, SharedAsyncClient};
 use polymarket_user_ws::PolyUserFillTracker;
-use position_tracker::{PositionTracker, create_position_channel, position_writer_loop};
-use types::{GlobalState, PriceCents, WsReload};
+use position_tracker::{create_position_channel, position_writer_loop, PositionTracker};
 use types::fxhash_str;
+use types::{GlobalState, PriceCents, WsReload};
 
 /// Polymarket CLOB API host
 const POLY_CLOB_HOST: &str = "https://clob.polymarket.com";
@@ -116,7 +116,10 @@ async fn run_btc_hot_swap(
         let next_boundary = window.start_ts + 15 * 60;
         let now_secs = (crate::types::unix_time_ms() / 1000) as i64;
         if next_boundary > now_secs {
-            tokio::time::sleep(tokio::time::Duration::from_secs((next_boundary - now_secs) as u64)).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(
+                (next_boundary - now_secs) as u64,
+            ))
+            .await;
         }
 
         let target_start = discovery::current_btc_window().start_ts;
@@ -143,7 +146,10 @@ async fn run_btc_hot_swap(
             let Some(pair) = maybe_pair else {
                 attempts += 1;
                 if attempts % 10 == 0 {
-                    warn!("[BTC] Waiting for new window markets ({} attempts)...", attempts);
+                    warn!(
+                        "[BTC] Waiting for new window markets ({} attempts)...",
+                        attempts
+                    );
                 }
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                 continue;
@@ -190,10 +196,14 @@ async fn run_btc_hot_swap(
 fn next_force_discovery_time(now: DateTime<Local>) -> DateTime<Local> {
     let today = now.date_naive();
     let noon = today.and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap());
-    let midnight_next = (today + chrono::Duration::days(1))
-        .and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+    let midnight_next =
+        (today + chrono::Duration::days(1)).and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
 
-    let next_naive = if now.naive_local() < noon { noon } else { midnight_next };
+    let next_naive = if now.naive_local() < noon {
+        noon
+    } else {
+        midnight_next
+    };
     Local
         .from_local_datetime(&next_naive)
         .single()
@@ -241,7 +251,12 @@ fn apply_discovery_refresh(
     let mut inserted = 0usize;
     let mut cleared = 0usize;
 
-    for (slot, pair) in open_slots.iter().take(fill_count).copied().zip(remaining.drain(..fill_count)) {
+    for (slot, pair) in open_slots
+        .iter()
+        .take(fill_count)
+        .copied()
+        .zip(remaining.drain(..fill_count))
+    {
         let fee_bps = crate::types::poly_fee_bps_for_pair(&pair);
         poly_async.cache_fee_rate(&pair.poly_yes_token, fee_bps);
         poly_async.cache_fee_rate(&pair.poly_no_token, fee_bps);
@@ -288,7 +303,8 @@ async fn run_scheduled_discovery(
                 continue;
             }
         };
-        let discovery = DiscoveryClient::new(KalshiApiClient::new(kalshi_config), TeamCache::load());
+        let discovery =
+            DiscoveryClient::new(KalshiApiClient::new(kalshi_config), TeamCache::load());
         let enabled_refs: Vec<&str> = enabled_leagues.iter().map(|s| s.as_str()).collect();
 
         info!("[DISCOVERY] Running forced refresh...");
@@ -332,16 +348,46 @@ async fn main() -> Result<()> {
             .with(file_layer)
             .init();
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(log_filter)
-            .init();
+        tracing_subscriber::fmt().with_env_filter(log_filter).init();
     }
 
-    dotenvy::dotenv().ok();
+    // A .env parse error must be fatal: dotenvy stops at the bad line and every
+    // var below it silently falls back to code defaults (this once flipped a
+    // shadow-mode config into a dry-run with no circuit-breaker overrides).
+    match dotenvy::dotenv() {
+        Ok(path) => info!("[ENV] loaded {}", path.display()),
+        Err(e) if e.not_found() => {
+            info!("[ENV] no .env file found; using process environment only")
+        }
+        Err(e) => {
+            error!(
+                "[ENV] FATAL: .env exists but failed to parse — refusing to run with a half-loaded config: {}",
+                e
+            );
+            std::process::exit(1);
+        }
+    }
+
+    // Single-writer guard: in shadow mode, hold an exclusive lock on the P&L
+    // file for the whole process lifetime. A second instance exits here, at
+    // boot, instead of interleaving rows into the same shadow files.
+    let _shadow_writer_lock = if std::env::var("EXEC_SHADOW_MODE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        let pnl_path = std::env::var("EXEC_SHADOW_PNL_FILE")
+            .unwrap_or_else(|_| "shadow_pnl.jsonl".to_string());
+        Some(execution::acquire_shadow_writer_lock(&pnl_path))
+    } else {
+        None
+    };
 
     info!("🚀 Prediction Market Arbitrage System v2.0");
-    info!("   Profit threshold: <{:.1}¢ ({:.1}% minimum profit)",
-          ARB_THRESHOLD * 100.0, (1.0 - ARB_THRESHOLD) * 100.0);
+    info!(
+        "   Profit threshold: <{:.1}¢ ({:.1}% minimum profit)",
+        ARB_THRESHOLD * 100.0,
+        (1.0 - ARB_THRESHOLD) * 100.0
+    );
     let enabled_leagues = config::enabled_leagues();
     if enabled_leagues.is_empty() {
         info!("   Monitored leagues: ALL");
@@ -350,7 +396,9 @@ async fn main() -> Result<()> {
     }
 
     // Check for dry run mode
-    let dry_run = std::env::var("DRY_RUN").map(|v| v == "1" || v == "true").unwrap_or(true);
+    let dry_run = std::env::var("DRY_RUN")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(true);
     if dry_run {
         info!("   Mode: DRY RUN (set DRY_RUN=0 to execute)");
     } else {
@@ -362,10 +410,9 @@ async fn main() -> Result<()> {
     info!("[KALSHI] API key loaded");
 
     // Load Polymarket credentials
-    let poly_private_key = std::env::var("POLY_PRIVATE_KEY")
-        .context("POLY_PRIVATE_KEY not set")?;
-    let poly_funder = std::env::var("POLY_FUNDER")
-        .context("POLY_FUNDER not set (your wallet address)")?;
+    let poly_private_key = std::env::var("POLY_PRIVATE_KEY").context("POLY_PRIVATE_KEY not set")?;
+    let poly_funder =
+        std::env::var("POLY_FUNDER").context("POLY_FUNDER not set (your wallet address)")?;
 
     // Create async Polymarket client and derive API credentials
     info!("[POLYMARKET] Creating async client and deriving API credentials...");
@@ -414,13 +461,17 @@ async fn main() -> Result<()> {
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
 
-    info!("🔍 Market discovery{}...",
-          if force_discovery { " (forced refresh)" } else { "" });
-
-    let discovery = DiscoveryClient::new(
-        KalshiApiClient::new(KalshiConfig::from_env()?),
-        team_cache
+    info!(
+        "🔍 Market discovery{}...",
+        if force_discovery {
+            " (forced refresh)"
+        } else {
+            ""
+        }
     );
+
+    let discovery =
+        DiscoveryClient::new(KalshiApiClient::new(KalshiConfig::from_env()?), team_cache);
 
     let enabled_league_refs: Vec<&str> = enabled_leagues.iter().map(|s| s.as_str()).collect();
     let result = if force_discovery {
@@ -446,10 +497,10 @@ async fn main() -> Result<()> {
     // Display discovered market pairs
     info!("📋 Discovered market pairs:");
     for pair in &result.pairs {
-        info!("   ✅ {} | {} | Kalshi: {}",
-              pair.description,
-              pair.market_type,
-              pair.kalshi_market_ticker);
+        info!(
+            "   ✅ {} | {} | Kalshi: {}",
+            pair.description, pair.market_type, pair.kalshi_market_ticker
+        );
     }
 
     // Build global state
@@ -461,7 +512,10 @@ async fn main() -> Result<()> {
             poly_async.cache_fee_rate(&pair.poly_no_token, fee_bps);
             s.add_pair(pair);
         }
-        info!("📡 Global state initialized: tracking {} markets", s.market_count());
+        info!(
+            "📡 Global state initialized: tracking {} markets",
+            s.market_count()
+        );
         s
     });
 
@@ -482,12 +536,15 @@ async fn main() -> Result<()> {
     //   - Buys 1 share on Polymarket on the opposite side (so you're hedged)
     //   - Uses current best ask prices from the live orderbooks
     //   - Exits after placing the orders
-    let test_trade = std::env::var("TEST_TRADE").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let test_trade = std::env::var("TEST_TRADE")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
     let test_trade_ticker = std::env::var("TEST_TRADE_TICKER").ok();
 
     if test_trade {
         let ticker = test_trade_ticker.context("TEST_TRADE=1 but TEST_TRADE_TICKER is not set")?;
-        let kalshi_side = std::env::var("TEST_TRADE_KALSHI_SIDE").unwrap_or_else(|_| "yes".to_string());
+        let kalshi_side =
+            std::env::var("TEST_TRADE_KALSHI_SIDE").unwrap_or_else(|_| "yes".to_string());
         let contracts: i64 = std::env::var("TEST_TRADE_CONTRACTS")
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
@@ -509,19 +566,27 @@ async fn main() -> Result<()> {
             let mut backoff = ws_initial_backoff_secs();
             loop {
                 let start = std::time::Instant::now();
-                let result =
-                    kalshi::run_ws(&kalshi_ws_config, kalshi_state.clone(), kalshi_tx.clone(), 0, None).await;
+                let result = kalshi::run_ws(
+                    &kalshi_ws_config,
+                    kalshi_state.clone(),
+                    kalshi_tx.clone(),
+                    0,
+                    None,
+                )
+                .await;
                 let connected_for = start.elapsed();
                 if let Err(e) = result {
                     let sleep_secs = backoff + ws_reconnect_jitter_secs();
                     error!(
                         "[KALSHI] WebSocket disconnected (test mode): {} - reconnecting in {}s...",
-                        e,
-                        sleep_secs
+                        e, sleep_secs
                     );
                     tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        backoff + ws_reconnect_jitter_secs(),
+                    ))
+                    .await;
                 }
                 backoff = ws_next_backoff_secs(backoff, connected_for);
             }
@@ -544,7 +609,10 @@ async fn main() -> Result<()> {
                     );
                     tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        backoff + ws_reconnect_jitter_secs(),
+                    ))
+                    .await;
                 }
                 backoff = ws_next_backoff_secs(backoff, connected_for);
             }
@@ -559,14 +627,17 @@ async fn main() -> Result<()> {
             &kalshi_side,
             contracts,
             wait_secs,
-        ).await?;
+        )
+        .await?;
 
         return Ok(());
     }
 
     let ws_reload_version = Arc::new(AtomicU64::new(0));
     let btc_enabled = enabled_leagues.is_empty()
-        || enabled_leagues.iter().any(|l| l.eq_ignore_ascii_case("btc"));
+        || enabled_leagues
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("btc"));
     if btc_enabled {
         if let Some(btc_market_id) = init_btc_router(&state) {
             let btc_discovery = DiscoveryClient::new(
@@ -577,7 +648,14 @@ async fn main() -> Result<()> {
             let btc_poly = poly_async.clone();
             let btc_reload = ws_reload_version.clone();
             tokio::spawn(async move {
-                run_btc_hot_swap(btc_state, btc_discovery, btc_poly, btc_reload, btc_market_id).await;
+                run_btc_hot_swap(
+                    btc_state,
+                    btc_discovery,
+                    btc_poly,
+                    btc_reload,
+                    btc_market_id,
+                )
+                .await;
             });
         } else {
             warn!("[BTC] Enabled but no BTC market found; hot swap disabled");
@@ -589,7 +667,13 @@ async fn main() -> Result<()> {
     let discovery_reload = ws_reload_version.clone();
     let discovery_leagues = enabled_leagues.clone();
     tokio::spawn(async move {
-        run_scheduled_discovery(discovery_state, discovery_poly, discovery_reload, discovery_leagues).await;
+        run_scheduled_discovery(
+            discovery_state,
+            discovery_poly,
+            discovery_reload,
+            discovery_leagues,
+        )
+        .await;
     });
 
     // Initialize execution infrastructure
@@ -614,6 +698,29 @@ async fn main() -> Result<()> {
         dry_run,
     ));
 
+    // Fetch balances/allowances once before execution starts. Live mode fails closed
+    // on unknown balances; shadow paper mode can also require this preflight so the
+    // simulated account rejects trades that a funded account would reject.
+    engine.refresh_balances().await;
+
+    // Balance gate: fetch free balances now and keep them fresh so sizing never
+    // commits cash a venue doesn't actually have (EXEC_BALANCE_REFRESH_SECS, default 30).
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let secs: u64 = std::env::var("EXEC_BALANCE_REFRESH_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30)
+                .max(5);
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(secs));
+            loop {
+                interval.tick().await;
+                engine.refresh_balances().await;
+            }
+        });
+    }
+
     // Keep reference to analytics for periodic saving and shutdown
     let analytics = engine.analytics().clone();
     let analytics_for_save = analytics.clone();
@@ -635,17 +742,20 @@ async fn main() -> Result<()> {
 
     // === TEST MODE: Synthetic arbitrage injection ===
     // TEST_ARB=1 to enable, TEST_ARB_TYPE=poly_yes_kalshi_no|kalshi_yes_poly_no|poly_only|kalshi_only
-    let test_arb = std::env::var("TEST_ARB").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let test_arb = std::env::var("TEST_ARB")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
     if test_arb {
         let test_state = state.clone();
         let test_exec_tx = exec_tx.clone();
         let test_dry_run = dry_run;
 
         // Parse arb type from environment (default: poly_yes_kalshi_no)
-        let arb_type_str = std::env::var("TEST_ARB_TYPE").unwrap_or_else(|_| "poly_yes_kalshi_no".to_string());
+        let arb_type_str =
+            std::env::var("TEST_ARB_TYPE").unwrap_or_else(|_| "poly_yes_kalshi_no".to_string());
 
         tokio::spawn(async move {
-            use types::{FastExecutionRequest, ArbType};
+            use types::{ArbType, FastExecutionRequest};
 
             // Wait for WebSocket connections to establish and populate orderbooks
             info!("[TEST] Injecting synthetic arbitrage opportunity in 10 seconds...");
@@ -658,7 +768,10 @@ async fn main() -> Result<()> {
                 "poly_only" | "poly" | "2" => ArbType::PolyOnly,
                 "kalshi_only" | "kalshi" | "3" => ArbType::KalshiOnly,
                 _ => {
-                    warn!("[TEST] Unknown TEST_ARB_TYPE='{}', defaulting to PolyYesKalshiNo", arb_type_str);
+                    warn!(
+                        "[TEST] Unknown TEST_ARB_TYPE='{}', defaulting to PolyYesKalshiNo",
+                        arb_type_str
+                    );
                     warn!("[TEST] Valid values: poly_yes_kalshi_no, kalshi_yes_poly_no, poly_only, kalshi_only");
                     ArbType::PolyYesKalshiNo
                 }
@@ -666,10 +779,22 @@ async fn main() -> Result<()> {
 
             // Set prices based on arb type for realistic test scenarios
             let (yes_price, no_price, description) = match arb_type {
-                ArbType::PolyYesKalshiNo => (40, 50, "P_yes=40¢ + K_no=50¢ + fee≈2¢ = 92¢ → 8¢ profit"),
-                ArbType::KalshiYesPolyNo => (40, 50, "K_yes=40¢ + P_no=50¢ + fee≈2¢ = 92¢ → 8¢ profit"),
-                ArbType::PolyOnly => (48, 50, "P_yes=48¢ + P_no=50¢ + fee=0¢ = 98¢ → 2¢ profit (NO FEES!)"),
-                ArbType::KalshiOnly => (44, 44, "K_yes=44¢ + K_no=44¢ + fee≈4¢ = 92¢ → 8¢ profit (DOUBLE FEES)"),
+                ArbType::PolyYesKalshiNo => {
+                    (40, 50, "P_yes=40¢ + K_no=50¢ + fee≈2¢ = 92¢ → 8¢ profit")
+                }
+                ArbType::KalshiYesPolyNo => {
+                    (40, 50, "K_yes=40¢ + P_no=50¢ + fee≈2¢ = 92¢ → 8¢ profit")
+                }
+                ArbType::PolyOnly => (
+                    48,
+                    50,
+                    "P_yes=48¢ + P_no=50¢ + fee=0¢ = 98¢ → 2¢ profit (NO FEES!)",
+                ),
+                ArbType::KalshiOnly => (
+                    44,
+                    44,
+                    "K_yes=44¢ + K_no=44¢ + fee≈4¢ = 92¢ → 8¢ profit (DOUBLE FEES)",
+                ),
             };
 
             // Find first market with valid state
@@ -683,15 +808,18 @@ async fn main() -> Result<()> {
                             market_id: market_id as u16,
                             yes_price,
                             no_price,
-                            yes_size: 1000,  // 1000¢ = 10 contracts
-                            no_size: 1000,   // 1000¢ = 10 contracts
+                            yes_size: 1000, // 1000¢ = 10 contracts
+                            no_size: 1000,  // 1000¢ = 10 contracts
                             arb_type,
                             poly_fee_bps,
                             detected_ns: 0,
                             detected_at_ms: crate::types::unix_time_ms(),
                         };
 
-                        warn!("[TEST] 🧪 Injecting synthetic {:?} arbitrage for: {}", arb_type, pair.description);
+                        warn!(
+                            "[TEST] 🧪 Injecting synthetic {:?} arbitrage for: {}",
+                            arb_type, pair.description
+                        );
                         warn!("[TEST]    Scenario: {}", description);
                         warn!("[TEST]    Position size capped to 10 contracts for safety");
                         warn!("[TEST]    Execution mode: DRY_RUN={}", test_dry_run);
@@ -730,12 +858,14 @@ async fn main() -> Result<()> {
                 let sleep_secs = backoff + ws_reconnect_jitter_secs();
                 error!(
                     "[KALSHI] WebSocket disconnected: {} - reconnecting in {}s...",
-                    e,
-                    sleep_secs
+                    e, sleep_secs
                 );
                 tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
             } else {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    backoff + ws_reconnect_jitter_secs(),
+                ))
+                .await;
             }
             backoff = ws_next_backoff_secs(backoff, connected_for);
         }
@@ -751,18 +881,26 @@ async fn main() -> Result<()> {
         loop {
             let start = std::time::Instant::now();
             let reload = Some(WsReload::new(poly_reload.clone()));
-            let result = polymarket::run_ws(poly_state.clone(), poly_exec_tx.clone(), poly_threshold, reload).await;
+            let result = polymarket::run_ws(
+                poly_state.clone(),
+                poly_exec_tx.clone(),
+                poly_threshold,
+                reload,
+            )
+            .await;
             let connected_for = start.elapsed();
             if let Err(e) = result {
                 let sleep_secs = backoff + ws_reconnect_jitter_secs();
                 error!(
                     "[POLYMARKET] WebSocket disconnected: {} - reconnecting in {}s...",
-                    e,
-                    sleep_secs
+                    e, sleep_secs
                 );
                 tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
             } else {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff + ws_reconnect_jitter_secs())).await;
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    backoff + ws_reconnect_jitter_secs(),
+                ))
+                .await;
             }
             backoff = ws_next_backoff_secs(backoff, connected_for);
         }
@@ -803,10 +941,16 @@ async fn main() -> Result<()> {
                 let mut with_both = 0;
 
                 // Track best executable edge (profit/contract): sell Kalshi at bid, buy Polymarket at ask
-                let mut best: Option<(i16, usize, bool, u16, u16, u16, u16, u16, u16, u16, u16)> = None;
+                let mut best: Option<(i16, usize, bool, u16, u16, u16, u16, u16, u16, u16, u16)> =
+                    None;
                 // (edge, index, is_yes_leg, p_yes, p_no, k_yes_bid, k_no_bid, k_fee_yes, k_fee_no, p_fee_yes, p_fee_no)
 
-                for (idx, market) in heartbeat_state.markets.iter().take(market_count).enumerate() {
+                for (idx, market) in heartbeat_state
+                    .markets
+                    .iter()
+                    .take(market_count)
+                    .enumerate()
+                {
                     let (k_yes, k_no, _, _) = market.kalshi.load();
                     let (p_yes, p_no, _, _) = market.poly.load();
 
@@ -837,11 +981,13 @@ async fn main() -> Result<()> {
                             .map(|p| crate::types::poly_fee_bps_for_pair(&p))
                             .unwrap_or(0);
                         let poly_fee_yes = poly_fee_cents(p_yes, poly_fee_bps);
-                        let edge_yes: i16 = k_yes_bid as i16 - p_yes as i16 - fee_yes as i16 - poly_fee_yes as i16;
+                        let edge_yes: i16 =
+                            k_yes_bid as i16 - p_yes as i16 - fee_yes as i16 - poly_fee_yes as i16;
 
                         let fee_no = kalshi_fee_cents(k_no_bid);
                         let poly_fee_no = poly_fee_cents(p_no, poly_fee_bps);
-                        let edge_no: i16 = k_no_bid as i16 - p_no as i16 - fee_no as i16 - poly_fee_no as i16;
+                        let edge_no: i16 =
+                            k_no_bid as i16 - p_no as i16 - fee_no as i16 - poly_fee_no as i16;
 
                         let (edge, is_yes_leg) = if edge_yes >= edge_no {
                             (edge_yes, true)
@@ -851,10 +997,34 @@ async fn main() -> Result<()> {
 
                         match best {
                             None => {
-                                best = Some((edge, idx, is_yes_leg, p_yes, p_no, k_yes_bid, k_no_bid, fee_yes, fee_no, poly_fee_yes, poly_fee_no))
+                                best = Some((
+                                    edge,
+                                    idx,
+                                    is_yes_leg,
+                                    p_yes,
+                                    p_no,
+                                    k_yes_bid,
+                                    k_no_bid,
+                                    fee_yes,
+                                    fee_no,
+                                    poly_fee_yes,
+                                    poly_fee_no,
+                                ))
                             }
                             Some((best_edge, ..)) if edge > best_edge => {
-                                best = Some((edge, idx, is_yes_leg, p_yes, p_no, k_yes_bid, k_no_bid, fee_yes, fee_no, poly_fee_yes, poly_fee_no))
+                                best = Some((
+                                    edge,
+                                    idx,
+                                    is_yes_leg,
+                                    p_yes,
+                                    p_no,
+                                    k_yes_bid,
+                                    k_no_bid,
+                                    fee_yes,
+                                    fee_no,
+                                    poly_fee_yes,
+                                    poly_fee_no,
+                                ))
                             }
                             _ => {}
                         }
@@ -877,7 +1047,20 @@ async fn main() -> Result<()> {
 
                 // Only log best opportunity if enabled
                 if best_opp_enabled {
-                    if let Some((best_edge, best_idx, is_yes_leg, p_yes, p_no, k_yes_bid, k_no_bid, fee_yes, fee_no, poly_fee_yes, poly_fee_no)) = best {
+                    if let Some((
+                        best_edge,
+                        best_idx,
+                        is_yes_leg,
+                        p_yes,
+                        p_no,
+                        k_yes_bid,
+                        k_no_bid,
+                        fee_yes,
+                        fee_no,
+                        poly_fee_yes,
+                        poly_fee_no,
+                    )) = best
+                    {
                         let desc = heartbeat_state
                             .markets
                             .get(best_idx)
@@ -885,23 +1068,26 @@ async fn main() -> Result<()> {
                             .map(|p| p.description.to_string())
                             .unwrap_or_else(|| "Unknown".to_string());
 
-                        let _edge_yes: i16 = k_yes_bid as i16 - p_yes as i16 - fee_yes as i16 - poly_fee_yes as i16;
-                        let _edge_no: i16 = k_no_bid as i16 - p_no as i16 - fee_no as i16 - poly_fee_no as i16;
+                        let _edge_yes: i16 =
+                            k_yes_bid as i16 - p_yes as i16 - fee_yes as i16 - poly_fee_yes as i16;
+                        let _edge_no: i16 =
+                            k_no_bid as i16 - p_no as i16 - fee_no as i16 - poly_fee_no as i16;
 
                         // Use best leg (YES or NO) - whichever has better edge
-                        let (kalshi_price, poly_price, kalshi_fee, poly_fee, profit_cents) = if is_yes_leg {
-                            // YES leg: selling Kalshi YES = buying Kalshi NO at complement price
-                            let kalshi_no_price = 100 - k_yes_bid;
-                            let total_cost = p_yes + kalshi_no_price + fee_yes + poly_fee_yes;
-                            let profit = 100 - total_cost as i16;
-                            (kalshi_no_price, p_yes, fee_yes, poly_fee_yes, profit)
-                        } else {
-                            // NO leg: selling Kalshi NO = buying Kalshi YES at complement price
-                            let kalshi_yes_price = 100 - k_no_bid;
-                            let total_cost = p_no + kalshi_yes_price + fee_no + poly_fee_no;
-                            let profit = 100 - total_cost as i16;
-                            (kalshi_yes_price, p_no, fee_no, poly_fee_no, profit)
-                        };
+                        let (kalshi_price, poly_price, kalshi_fee, poly_fee, profit_cents) =
+                            if is_yes_leg {
+                                // YES leg: selling Kalshi YES = buying Kalshi NO at complement price
+                                let kalshi_no_price = 100 - k_yes_bid;
+                                let total_cost = p_yes + kalshi_no_price + fee_yes + poly_fee_yes;
+                                let profit = 100 - total_cost as i16;
+                                (kalshi_no_price, p_yes, fee_yes, poly_fee_yes, profit)
+                            } else {
+                                // NO leg: selling Kalshi NO = buying Kalshi YES at complement price
+                                let kalshi_yes_price = 100 - k_no_bid;
+                                let total_cost = p_no + kalshi_yes_price + fee_no + poly_fee_no;
+                                let profit = 100 - total_cost as i16;
+                                (kalshi_yes_price, p_no, fee_no, poly_fee_no, profit)
+                            };
 
                         let sig = format!(
                             "{}|{}|{}|{}|{}",
@@ -914,7 +1100,9 @@ async fn main() -> Result<()> {
                         let now = std::time::Instant::now();
                         let unchanged = last_best_sig.as_deref() == Some(&sig);
 
-                        if !unchanged || now.duration_since(last_best_logged_at) >= best_log_min_interval {
+                        if !unchanged
+                            || now.duration_since(last_best_logged_at) >= best_log_min_interval
+                        {
                             last_best_sig = Some(sig);
                             last_best_logged_at = now;
                             info!(
@@ -973,7 +1161,10 @@ async fn run_test_trade(
 
     let kalshi_side = kalshi_side.to_lowercase();
     if kalshi_side != "yes" && kalshi_side != "no" {
-        anyhow::bail!("TEST_TRADE_KALSHI_SIDE must be 'yes' or 'no' (got '{}')", kalshi_side);
+        anyhow::bail!(
+            "TEST_TRADE_KALSHI_SIDE must be 'yes' or 'no' (got '{}')",
+            kalshi_side
+        );
     }
 
     let market_id = state
@@ -985,7 +1176,10 @@ async fn run_test_trade(
         .context("Market id not found in state")?;
 
     let pair = market.pair().context("Market has no pair metadata")?;
-    info!("[TEST_TRADE] Using market_id={} | {}", market_id, pair.description);
+    info!(
+        "[TEST_TRADE] Using market_id={} | {}",
+        market_id, pair.description
+    );
     info!("[TEST_TRADE] Kalshi ticker: {}", pair.kalshi_market_ticker);
     info!("[TEST_TRADE] Poly yes token: {}", pair.poly_yes_token);
     info!("[TEST_TRADE] Poly no  token: {}", pair.poly_no_token);
@@ -1006,7 +1200,10 @@ async fn run_test_trade(
         if Instant::now() >= deadline {
             anyhow::bail!(
                 "Timed out waiting for prices (Kalshi yes/no={}¢/{}¢, Poly yes/no={}¢/{}¢)",
-                k_yes, k_no, p_yes, p_no
+                k_yes,
+                k_no,
+                p_yes,
+                p_no
             );
         }
 
@@ -1051,7 +1248,12 @@ async fn run_test_trade(
 
     // 1) Kalshi IOC buy
     let k_resp = kalshi_api
-        .buy_ioc(kalshi_market_ticker, &kalshi_side, kalshi_price_cents, contracts)
+        .buy_ioc(
+            kalshi_market_ticker,
+            &kalshi_side,
+            kalshi_price_cents,
+            contracts,
+        )
         .await
         .context("Kalshi buy_ioc failed")?;
 
@@ -1070,9 +1272,7 @@ async fn run_test_trade(
 
     info!(
         "[TEST_TRADE] Polymarket order: id={} filled={:.2} cost=${:.4}",
-        p_fill.order_id,
-        p_fill.filled_size,
-        p_fill.fill_cost
+        p_fill.order_id, p_fill.filled_size, p_fill.fill_cost
     );
 
     // Check if we should close positions
@@ -1085,12 +1285,18 @@ async fn run_test_trade(
         let poly_filled = p_fill.filled_size;
 
         if kalshi_filled > 0 || poly_filled > 0.0 {
-            info!("[TEST_TRADE] Waiting {}s before closing positions...", wait_secs);
+            info!(
+                "[TEST_TRADE] Waiting {}s before closing positions...",
+                wait_secs
+            );
             tokio::time::sleep(Duration::from_secs(wait_secs)).await;
 
             // Close Kalshi position (sell what we bought)
             if kalshi_filled > 0 {
-                info!("[TEST_TRADE] Closing Kalshi: SELL {} @1¢ x{}", kalshi_side, kalshi_filled);
+                info!(
+                    "[TEST_TRADE] Closing Kalshi: SELL {} @1¢ x{}",
+                    kalshi_side, kalshi_filled
+                );
                 match kalshi_api
                     .sell_ioc(kalshi_market_ticker, &kalshi_side, 1, kalshi_filled)
                     .await
@@ -1123,9 +1329,7 @@ async fn run_test_trade(
                     Ok(fill) => {
                         info!(
                             "[TEST_TRADE] Poly close: id={} filled={:.2} revenue=${:.4}",
-                            fill.order_id,
-                            fill.filled_size,
-                            fill.fill_cost
+                            fill.order_id, fill.filled_size, fill.fill_cost
                         );
                     }
                     Err(e) => {

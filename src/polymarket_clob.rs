@@ -5,12 +5,13 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow};
-use base64::Engine;
+use crate::polymarket_user_ws::PolyUserFillTracker;
+use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine;
 use ethers::signers::{LocalWallet, Signer};
-use ethers::types::H256;
 use ethers::types::transaction::eip712::{Eip712, TypedData};
+use ethers::types::H256;
 use ethers::types::U256;
 use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -19,8 +20,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{ info, warn, debug};
-use crate::polymarket_user_ws::PolyUserFillTracker;
+use tracing::{debug, info, warn};
 
 const USER_AGENT: &str = "py_clob_client";
 const MSG_TO_SIGN: &str = "This message attests that I control the given wallet";
@@ -38,6 +38,21 @@ fn order_debug_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// FOK orders are atomic: a POST response with status "matched" means the order
+/// filled completely at the requested size. When enabled, skip REST fill polling
+/// (1–5s of eventual consistency) and return immediately so the cross-platform
+/// hedge can fire while the opportunity still exists. Cost starts as the
+/// worst-case limit estimate and is corrected by the user-WS fill tracker /
+/// reconcile_poly_for_reporting. Kill switch: EXEC_POLY_FOK_FAST_ACK=0.
+fn fok_fast_ack_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("EXEC_POLY_FOK_FAST_ACK")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 /// When enabled, BUY FOK orders use floor-quantized USDC (slightly less budget)
 /// instead of ceil-quantized (slightly more budget). Reduces over-fill headroom
 /// by at most $0.01 per order. Default: disabled (current behavior preserved).
@@ -47,6 +62,28 @@ fn poly_usdc_floor_enabled() -> bool {
         std::env::var("EXEC_POLY_USDC_FLOOR")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
+    })
+}
+
+/// Polymarket signature type depends on the wallet that funds/signs the order:
+/// EOA=0, Polymarket proxy=1, Gnosis Safe=2, deposit wallet=3.
+fn poly_signature_type() -> i32 {
+    static CACHED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        match std::env::var("POLY_SIGNATURE_TYPE")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            Some(v @ 0..=3) => v,
+            Some(v) => {
+                warn!(
+                    "[POLY][CONFIG] invalid POLY_SIGNATURE_TYPE={} (expected 0..3); defaulting to 1",
+                    v
+                );
+                1
+            }
+            None => 1,
+        }
     })
 }
 
@@ -157,7 +194,10 @@ fn add_default_headers(headers: &mut HeaderMap) {
 
 #[inline(always)]
 fn current_unix_ts() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn clob_auth_digest(chain_id: u64, address_str: &str, timestamp: u64, nonce: u64) -> Result<H256> {
@@ -196,34 +236,34 @@ struct OrderData<'a> {
     signer: &'a str,
     expiration: &'a str,
     signature_type: i32,
-    salt: u128
+    salt: u128,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OrderStruct {
-    pub salt: u128, 
-    pub maker: String, 
-    pub signer: String, 
+    pub salt: u128,
+    pub maker: String,
+    pub signer: String,
     pub taker: String,
-    #[serde(rename = "tokenId")] 
+    #[serde(rename = "tokenId")]
     pub token_id: String,
-    #[serde(rename = "makerAmount")] 
+    #[serde(rename = "makerAmount")]
     pub maker_amount: String,
-    #[serde(rename = "takerAmount")] 
+    #[serde(rename = "takerAmount")]
     pub taker_amount: String,
-    pub expiration: String, 
+    pub expiration: String,
     pub nonce: String,
-    #[serde(rename = "feeRateBps")] 
+    #[serde(rename = "feeRateBps")]
     pub fee_rate_bps: String,
     pub side: i32,
-    #[serde(rename = "signatureType")] 
+    #[serde(rename = "signatureType")]
     pub signature_type: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SignedOrder { 
-    pub order: OrderStruct, 
-    pub signature: String 
+pub struct SignedOrder {
+    pub order: OrderStruct,
+    pub signature: String,
 }
 
 impl SignedOrder {
@@ -267,7 +307,11 @@ impl SignedOrder {
 
 #[inline(always)]
 fn generate_seed() -> u128 {
-    (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() % u128::from(u32::MAX)) as u128
+    (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % u128::from(u32::MAX)) as u128
 }
 
 // ============================================================================
@@ -288,24 +332,30 @@ pub fn price_to_bps(price: f64) -> u64 {
 const POLY_USDC_SCALE: u128 = 1_000_000;
 const POLY_SHARE_SCALE: u128 = 1_000_000;
 const POLY_USDC_QUANT: u128 = 10_000; // 0.01 USDC in micro
-const POLY_SHARE_QUANT_4DP: u128 = 100;   // 0.0001 shares in micro
+const POLY_SHARE_QUANT_4DP: u128 = 100; // 0.0001 shares in micro
 const POLY_SHARE_QUANT_2DP: u128 = 10_000; // 0.01 shares in micro
 
 #[inline(always)]
 fn ceil_div_u128(n: u128, d: u128) -> u128 {
-    if d == 0 { return 0; }
+    if d == 0 {
+        return 0;
+    }
     (n + (d - 1)) / d
 }
 
 #[inline(always)]
 fn quantize_floor(amount: u128, quantum: u128) -> u128 {
-    if quantum == 0 { return amount; }
+    if quantum == 0 {
+        return amount;
+    }
     (amount / quantum) * quantum
 }
 
 #[inline(always)]
 fn quantize_ceil(amount: u128, quantum: u128) -> u128 {
-    if quantum == 0 { return amount; }
+    if quantum == 0 {
+        return amount;
+    }
     ceil_div_u128(amount, quantum) * quantum
 }
 
@@ -522,9 +572,10 @@ fn extract_trade_price_size(value: &Value) -> Option<(f64, f64)> {
                 "size_matched",
                 "matched_size",
             ];
-            if let (Some(price_raw), Some(size_raw)) =
-                (parse_f64_keys(value, &price_keys), parse_f64_keys(value, &size_keys))
-            {
+            if let (Some(price_raw), Some(size_raw)) = (
+                parse_f64_keys(value, &price_keys),
+                parse_f64_keys(value, &size_keys),
+            ) {
                 let price = normalize_price(price_raw);
                 let size = normalize_size(size_raw);
                 if price > 0.0 && price <= 1.0 && size > 0.0 {
@@ -679,7 +730,7 @@ pub struct PolyOrderbook {
 pub struct PolymarketAsyncClient {
     host: String,
     chain_id: u64,
-    http: reqwest::Client,  // Async client with connection pooling
+    http: reqwest::Client, // Async client with connection pooling
     wallet: Arc<LocalWallet>,
     funder: String,
     wallet_address_str: String,
@@ -721,8 +772,14 @@ impl PolymarketAsyncClient {
         let sig = self.wallet.sign_hash(digest)?;
         let mut headers = HeaderMap::new();
         headers.insert("POLY_ADDRESS", self.address_header.clone());
-        headers.insert("POLY_SIGNATURE", HeaderValue::from_str(&format!("0x{}", sig))?);
-        headers.insert("POLY_TIMESTAMP", HeaderValue::from_str(&timestamp.to_string())?);
+        headers.insert(
+            "POLY_SIGNATURE",
+            HeaderValue::from_str(&format!("0x{}", sig))?,
+        );
+        headers.insert(
+            "POLY_TIMESTAMP",
+            HeaderValue::from_str(&timestamp.to_string())?,
+        );
         headers.insert("POLY_NONCE", HeaderValue::from_str(&nonce.to_string())?);
         add_default_headers(&mut headers);
         Ok(headers)
@@ -742,30 +799,46 @@ impl PolymarketAsyncClient {
     }
 
     /// Build L2 headers for authenticated requests
-    fn build_l2_headers(&self, method: &str, path: &str, body: Option<&str>, creds: &PreparedCreds) -> Result<HeaderMap> {
+    fn build_l2_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        creds: &PreparedCreds,
+    ) -> Result<HeaderMap> {
         let timestamp = current_unix_ts();
         let mut message = format!("{}{}{}", timestamp, method, path);
-        if let Some(b) = body { message.push_str(b); }
+        if let Some(b) = body {
+            message.push_str(b);
+        }
 
         let sig_b64 = creds.sign_b64(message.as_bytes());
 
         let mut headers = HeaderMap::with_capacity(9);
         headers.insert("POLY_ADDRESS", self.address_header.clone());
         headers.insert("POLY_SIGNATURE", HeaderValue::from_str(&sig_b64)?);
-        headers.insert("POLY_TIMESTAMP", HeaderValue::from_str(&timestamp.to_string())?);
+        headers.insert(
+            "POLY_TIMESTAMP",
+            HeaderValue::from_str(&timestamp.to_string())?,
+        );
         headers.insert("POLY_API_KEY", creds.api_key_header());
         headers.insert("POLY_PASSPHRASE", creds.passphrase_header());
         add_default_headers(&mut headers);
         Ok(headers)
     }
 
-    /// Post order 
-    pub async fn post_order_async(&self, body: String, creds: &PreparedCreds) -> Result<reqwest::Response> {
+    /// Post order
+    pub async fn post_order_async(
+        &self,
+        body: String,
+        creds: &PreparedCreds,
+    ) -> Result<reqwest::Response> {
         let path = "/order";
         let url = format!("{}{}", self.host, path);
         let headers = self.build_l2_headers("POST", path, Some(&body), creds)?;
 
-        let resp = self.http
+        let resp = self
+            .http
             .post(&url)
             .headers(headers)
             .body(body)
@@ -778,17 +851,17 @@ impl PolymarketAsyncClient {
         Ok(resp)
     }
 
-    /// Get order by ID 
-    pub async fn get_order_async(&self, order_id: &str, creds: &PreparedCreds) -> Result<PolymarketOrderResponse> {
+    /// Get order by ID
+    pub async fn get_order_async(
+        &self,
+        order_id: &str,
+        creds: &PreparedCreds,
+    ) -> Result<PolymarketOrderResponse> {
         let path = format!("/data/order/{}", order_id);
         let url = format!("{}{}", self.host, path);
         let headers = self.build_l2_headers("GET", &path, None, creds)?;
 
-        let resp = self.http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await?;
+        let resp = self.http.get(&url).headers(headers).send().await?;
 
         // Keep REST polling noise at debug level
         debug!("[POLY][REST] <- status={}", resp.status());
@@ -814,7 +887,45 @@ impl PolymarketAsyncClient {
             .map_err(|e| anyhow!("get_order decode failed: {} | body={}", e, trimmed))?)
     }
 
-    pub async fn get_trade_value_async(&self, trade_id: &str, creds: &PreparedCreds) -> Result<Value> {
+    /// Fetch available USDC collateral in cents from GET /balance-allowance.
+    /// `POLY_SIGNATURE_TYPE` must match the funded wallet type.
+    /// Response `balance` is a string in micro-USDC (1e6 = $1).
+    /// NOTE: the L2 signature covers the bare endpoint path only — query params go
+    /// in the URL but NOT in the signed message (matches py-clob-client; signing
+    /// the full query string gets 401 "Unauthorized/Invalid api key").
+    pub async fn get_collateral_balance_cents_async(&self, creds: &PreparedCreds) -> Result<i64> {
+        let path = "/balance-allowance";
+        let url = format!(
+            "{}{}?asset_type=COLLATERAL&signature_type={}",
+            self.host,
+            path,
+            poly_signature_type()
+        );
+        let headers = self.build_l2_headers("GET", path, None, creds)?;
+
+        let resp = self.http.get(&url).headers(headers).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("get_balance_allowance failed {}: {}", status, body));
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        let v: Value = serde_json::from_str(body.trim())
+            .map_err(|e| anyhow!("get_balance_allowance decode failed: {} | body={}", e, body))?;
+        let micro: i64 = v
+            .get("balance")
+            .and_then(|b| b.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| anyhow!("get_balance_allowance missing 'balance': {}", body))?;
+        Ok(micro / 10_000) // micro-USDC → cents
+    }
+
+    pub async fn get_trade_value_async(
+        &self,
+        trade_id: &str,
+        creds: &PreparedCreds,
+    ) -> Result<Value> {
         let paths = [
             format!("/data/trade/{}", trade_id),
             format!("/data/trades/{}", trade_id),
@@ -824,11 +935,7 @@ impl PolymarketAsyncClient {
             let url = format!("{}{}", self.host, path);
             let headers = self.build_l2_headers("GET", &path, None, creds)?;
 
-            let resp = self.http
-                .get(&url)
-                .headers(headers)
-                .send()
-                .await?;
+            let resp = self.http.get(&url).headers(headers).send().await?;
 
             // Keep REST polling noise at debug level
             debug!("[POLY][REST] <- status={}", resp.status());
@@ -860,7 +967,8 @@ impl PolymarketAsyncClient {
     /// Check neg_risk for token - with caching
     pub async fn check_neg_risk(&self, token_id: &str) -> Result<bool> {
         let url = format!("{}/neg-risk?token_id={}", self.host, token_id);
-        let resp = self.http
+        let resp = self
+            .http
             .get(&url)
             .header("User-Agent", USER_AGENT)
             .send()
@@ -879,7 +987,8 @@ impl PolymarketAsyncClient {
     /// Get orderbook for a token
     pub async fn get_orderbook(&self, token_id: &str) -> Result<PolyOrderbook> {
         let url = format!("{}/book?token_id={}", self.host, token_id);
-        let resp = self.http
+        let resp = self
+            .http
             .get(&url)
             .header("User-Agent", USER_AGENT)
             .send()
@@ -890,7 +999,6 @@ impl PolymarketAsyncClient {
         let book: PolyOrderbook = resp.json().await?;
         Ok(book)
     }
-
 }
 
 /// Shared async client wrapper for use in execution engine
@@ -957,6 +1065,13 @@ impl SharedAsyncClient {
         self.inner.get_orderbook(token_id).await
     }
 
+    /// Available USDC collateral in cents (free balance, not locked in orders).
+    pub async fn get_collateral_balance_cents(&self) -> Result<i64> {
+        self.inner
+            .get_collateral_balance_cents_async(&self.creds)
+            .await
+    }
+
     /// Get the current best bid price for a token (in dollars)
     pub async fn get_best_bid_price(&self, token_id: &str) -> Result<f64> {
         let orderbook = self.get_orderbook(token_id).await?;
@@ -977,49 +1092,62 @@ impl SharedAsyncClient {
         best_bid_price.ok_or_else(|| anyhow!("No valid bids available for token {}", token_id))
     }
 
-    /// Execute FOK buy order - 
+    /// Execute FOK buy order -
     pub async fn buy_fok(&self, token_id: &str, price: f64, size: f64) -> Result<PolyFillAsync> {
-    debug_assert!(!token_id.is_empty(), "token_id must not be empty");
-    debug_assert!(price > 0.0 && price < 1.0, "price must be 0 < p < 1");
-    debug_assert!(size > 0.0, "size must be > 0");
-    if order_debug_enabled() {
-        info!("[POLY] buy_fok request: token={} price={:.6} size={:.6}", token_id, price, size);
-    } else {
-        debug!("[POLY] buy_fok request: token={} price={:.6} size={:.6}", token_id, price, size);
-    }
+        debug_assert!(!token_id.is_empty(), "token_id must not be empty");
+        debug_assert!(price > 0.0 && price < 1.0, "price must be 0 < p < 1");
+        debug_assert!(size > 0.0, "size must be > 0");
+        if order_debug_enabled() {
+            info!(
+                "[POLY] buy_fok request: token={} price={:.6} size={:.6}",
+                token_id, price, size
+            );
+        } else {
+            debug!(
+                "[POLY] buy_fok request: token={} price={:.6} size={:.6}",
+                token_id, price, size
+            );
+        }
 
-    // Polymarket rejects marketable BUYs below $1.00 notional.
-    // Enforce it in *the same units* the API checks: micro-USDC (1e6) with 2dp precision.
-    let price_bps = price_to_bps(price);
-    let taker_share_micro = size_to_share_micro_4dp_ceil(size);
-    let (_side, maker_micro, _taker) = get_order_amounts_buy(taker_share_micro, price_bps);
+        // Polymarket rejects marketable BUYs below $1.00 notional.
+        // Enforce it in *the same units* the API checks: micro-USDC (1e6) with 2dp precision.
+        let price_bps = price_to_bps(price);
+        let taker_share_micro = size_to_share_micro_4dp_ceil(size);
+        let (_side, maker_micro, _taker) = get_order_amounts_buy(taker_share_micro, price_bps);
 
-    if maker_micro < POLY_USDC_SCALE {
-        let notional_usdc = (maker_micro as f64) / (POLY_USDC_SCALE as f64);
-        warn!(
+        if maker_micro < POLY_USDC_SCALE {
+            let notional_usdc = (maker_micro as f64) / (POLY_USDC_SCALE as f64);
+            warn!(
             "[POLY] buy_fok rejected: below min notional: token={} price={:.4} size={:.4} maker_micro={} (<{}) notional=${:.4}",
             token_id, price, size, maker_micro, POLY_USDC_SCALE, notional_usdc
         );
-        return Err(anyhow!(
+            return Err(anyhow!(
             "Polymarket order below minimum notional: maker_micro={} (<{}), price={:.4}, size={:.4}, token={}",
             maker_micro, POLY_USDC_SCALE, price, size, token_id
         ));
+        }
+
+        // Convert back to f64 shares for the rest of the pipeline.
+        let adj_size = (taker_share_micro as f64) / (POLY_SHARE_SCALE as f64);
+        self.execute_order(token_id, price, adj_size, "BUY", PolyOrderType::FOK)
+            .await
     }
 
-    // Convert back to f64 shares for the rest of the pipeline.
-    let adj_size = (taker_share_micro as f64) / (POLY_SHARE_SCALE as f64);
-    self.execute_order(token_id, price, adj_size, "BUY", PolyOrderType::FOK).await
-    }
-
-    /// Execute FAK buy order - 
+    /// Execute FAK buy order -
     pub async fn buy_fak(&self, token_id: &str, price: f64, size: f64) -> Result<PolyFillAsync> {
         debug_assert!(!token_id.is_empty(), "token_id must not be empty");
         debug_assert!(price > 0.0 && price < 1.0, "price must be 0 < p < 1");
         debug_assert!(size > 0.0, "size must be > 0");
         if order_debug_enabled() {
-            info!("[POLY] buy_fak request: token={} price={:.6} size={:.6}", token_id, price, size);
+            info!(
+                "[POLY] buy_fak request: token={} price={:.6} size={:.6}",
+                token_id, price, size
+            );
         } else {
-            debug!("[POLY] buy_fak request: token={} price={:.6} size={:.6}", token_id, price, size);
+            debug!(
+                "[POLY] buy_fak request: token={} price={:.6} size={:.6}",
+                token_id, price, size
+            );
         }
 
         // Polymarket rejects marketable BUYs below $1.00 notional.
@@ -1042,7 +1170,8 @@ impl SharedAsyncClient {
 
         // Convert back to f64 shares for the rest of the pipeline.
         let adj_size = (taker_share_micro as f64) / (POLY_SHARE_SCALE as f64);
-        self.execute_order(token_id, price, adj_size, "BUY", PolyOrderType::FAK).await
+        self.execute_order(token_id, price, adj_size, "BUY", PolyOrderType::FAK)
+            .await
     }
 
     /// Execute FOK buy order for an exact share size.
@@ -1051,7 +1180,12 @@ impl SharedAsyncClient {
     /// minimum marketable BUY notional. If the requested size at the given
     /// price would be rejected (< $1.00 notional in the API's micro-USDC units),
     /// this returns an error.
-    pub async fn buy_fok_exact(&self, token_id: &str, price: f64, size: f64) -> Result<PolyFillAsync> {
+    pub async fn buy_fok_exact(
+        &self,
+        token_id: &str,
+        price: f64,
+        size: f64,
+    ) -> Result<PolyFillAsync> {
         debug_assert!(!token_id.is_empty(), "token_id must not be empty");
         debug_assert!(price > 0.0 && price < 1.0, "price must be 0 < p < 1");
         debug_assert!(size > 0.0, "size must be > 0");
@@ -1071,11 +1205,11 @@ impl SharedAsyncClient {
 
         // Quantize up to allowed share precision for BUY.
         let adj_size = (taker_share_micro as f64) / (POLY_SHARE_SCALE as f64);
-        self.execute_order(token_id, price, adj_size, "BUY", PolyOrderType::FOK).await
+        self.execute_order(token_id, price, adj_size, "BUY", PolyOrderType::FOK)
+            .await
     }
 
-
-    /// Execute FOK sell order - 
+    /// Execute FOK sell order -
     pub async fn sell_fok(&self, token_id: &str, price: f64, size: f64) -> Result<PolyFillAsync> {
         debug_assert!(!token_id.is_empty(), "token_id must not be empty");
         debug_assert!(price > 0.0 && price < 1.0, "price must be 0 < p < 1");
@@ -1089,7 +1223,8 @@ impl SharedAsyncClient {
             ));
         }
         let adj_size = (share_micro as f64) / (POLY_SHARE_SCALE as f64);
-        self.execute_order(token_id, price, adj_size, "SELL", PolyOrderType::FOK).await
+        self.execute_order(token_id, price, adj_size, "SELL", PolyOrderType::FOK)
+            .await
     }
 
     /// Execute FAK sell order -
@@ -1106,7 +1241,8 @@ impl SharedAsyncClient {
             ));
         }
         let adj_size = (share_micro as f64) / (POLY_SHARE_SCALE as f64);
-        self.execute_order(token_id, price, adj_size, "SELL", PolyOrderType::FAK).await
+        self.execute_order(token_id, price, adj_size, "SELL", PolyOrderType::FAK)
+            .await
     }
 
     async fn execute_order(
@@ -1119,7 +1255,10 @@ impl SharedAsyncClient {
     ) -> Result<PolyFillAsync> {
         // Serialize order submissions to prevent Polymarket from silently dropping
         // concurrent FOK orders from the same account (rate limiting).
-        let _permit = self.order_semaphore.acquire().await
+        let _permit = self
+            .order_semaphore
+            .acquire()
+            .await
             .map_err(|_| anyhow!("order semaphore closed"))?;
 
         // Check neg_risk cache first
@@ -1140,7 +1279,8 @@ impl SharedAsyncClient {
 
         let fee_rate_bps = self.fee_rate_bps(token_id);
         // Build signed order
-        let signed = self.build_signed_order(token_id, price, size, side, neg_risk, fee_rate_bps)?;
+        let signed =
+            self.build_signed_order(token_id, price, size, side, neg_risk, fee_rate_bps)?;
         // Owner must be the API key (not wallet address or funder!)
         let body = signed.post_body(&self.creds.api_key, order_type.as_str());
 
@@ -1169,8 +1309,13 @@ impl SharedAsyncClient {
         }
 
         // Best-effort structured decode, but keep the raw body visible either way.
-        let parsed: PolyPostOrderResponse = serde_json::from_str(post_trimmed)
-            .map_err(|e| anyhow!("Polymarket order post decode failed: {} | body={}", e, post_trimmed))?;
+        let parsed: PolyPostOrderResponse = serde_json::from_str(post_trimmed).map_err(|e| {
+            anyhow!(
+                "Polymarket order post decode failed: {} | body={}",
+                e,
+                post_trimmed
+            )
+        })?;
 
         // Log the response at info level for order tracking
         if order_debug_enabled() {
@@ -1219,10 +1364,37 @@ impl SharedAsyncClient {
             }
         }
 
-        let order_id = parsed
-            .order_id
-            .clone()
-            .ok_or_else(|| anyhow!("Polymarket order post missing order id | body={}", post_trimmed))?;
+        let order_id = parsed.order_id.clone().ok_or_else(|| {
+            anyhow!(
+                "Polymarket order post missing order id | body={}",
+                post_trimmed
+            )
+        })?;
+
+        // FOK fast-ack: status "matched" on an atomic FOK means a complete fill at the
+        // requested size — don't burn 1-5s polling get_order before hedging. "delayed"
+        // and other statuses still go through the polling/WS path below because the
+        // fill is not guaranteed for them.
+        if matches!(order_type, PolyOrderType::FOK)
+            && parsed
+                .status
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("matched"))
+                .unwrap_or(false)
+            && fok_fast_ack_enabled()
+        {
+            info!(
+                "[POLY][ORDER] FOK fast-ack: POST status=matched → filled={:.4} @{:.4} (worst-case cost, WS reconciles) order_id={}",
+                size, price, order_id
+            );
+            return Ok(PolyFillAsync {
+                order_id,
+                filled_size: size,
+                fill_cost: size * price,
+                fill_cost_is_actual: false,
+                associate_trades: vec![],
+            });
+        }
 
         // Query fill status (eventual consistency: retry with backoff if the API returns null/empty)
         // IMPORTANT: After posting an order, Polymarket may:
@@ -1245,7 +1417,7 @@ impl SharedAsyncClient {
 
         // If the order doesn't appear after 20 attempts (~12 seconds with exponential backoff),
         // it was likely rejected immediately. Stop polling and return 0 fill.
-        const PERMANENT_FAILURE_THRESHOLD: u32 = 20;
+        const PERMANENT_FAILURE_THRESHOLD: u32 = 8;
 
         let post_status = parsed.status.clone().unwrap_or_default();
         let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1288,7 +1460,14 @@ impl SharedAsyncClient {
                                 order_info = Some(PolymarketOrderResponse {
                                     status: "MATCHED".to_string(),
                                     size_matched: format!("{:.6}", snap.total_size),
-                                    price: format!("{:.6}", if snap.total_size > 0.0 { snap.total_cost / snap.total_size } else { 0.0 }),
+                                    price: format!(
+                                        "{:.6}",
+                                        if snap.total_size > 0.0 {
+                                            snap.total_cost / snap.total_size
+                                        } else {
+                                            0.0
+                                        }
+                                    ),
                                     associate_trades: vec![],
                                 });
                                 break;
@@ -1415,7 +1594,8 @@ impl SharedAsyncClient {
             }
         }
 
-        let order_info = order_info.ok_or_else(|| anyhow!("get_order never returned a usable response"))?;
+        let order_info =
+            order_info.ok_or_else(|| anyhow!("get_order never returned a usable response"))?;
         let filled_size: f64 = order_info.size_matched.parse().unwrap_or(0.0);
         let order_price: f64 = order_info.price.parse().unwrap_or(price);
         let fill_cost: f64 = filled_size * order_price;
@@ -1430,7 +1610,14 @@ impl SharedAsyncClient {
             };
             info!(
                 "[POLY][FILL] ✅ {} {}: status={}, filled={:.6}/{:.2} @{:.4} (cost=${:.2}){}",
-                side, order_id, order_info.status, filled_size, size, order_price, fill_cost, fractional_warning
+                side,
+                order_id,
+                order_info.status,
+                filled_size,
+                size,
+                order_price,
+                fill_cost,
+                fractional_warning
             );
         } else {
             warn!(
@@ -1475,9 +1662,7 @@ impl SharedAsyncClient {
         if (summary.total_size - fill.filled_size).abs() > 0.01 {
             warn!(
                 "[POLY][FILL] trade size mismatch: order_size={:.6} trade_size={:.6} (order_id={})",
-                fill.filled_size,
-                summary.total_size,
-                fill.order_id
+                fill.filled_size, summary.total_size, fill.order_id
             );
         }
 
@@ -1495,7 +1680,11 @@ impl SharedAsyncClient {
         base_delay_ms: u64,
     ) -> Option<Value> {
         for attempt in 0..max_attempts {
-            match self.inner.get_trade_value_async(trade_id, &self.creds).await {
+            match self
+                .inner
+                .get_trade_value_async(trade_id, &self.creds)
+                .await
+            {
                 Ok(value) => return Some(value),
                 Err(e) => {
                     let msg = e.to_string();
@@ -1620,7 +1809,11 @@ impl SharedAsyncClient {
         };
 
         if !price_valid(price_bps) {
-            return Err(anyhow!("price {} ({}bps) outside allowed range", price, price_bps));
+            return Err(anyhow!(
+                "price {} ({}bps) outside allowed range",
+                price,
+                price_bps
+            ));
         }
 
         let (side_code, maker_amt, taker_amt) = if side.eq_ignore_ascii_case("BUY") {
@@ -1649,8 +1842,9 @@ impl SharedAsyncClient {
         let maker_amount_str = maker_amt.to_string();
         let taker_amount_str = taker_amt.to_string();
         let fee_rate_bps_str = fee_rate_bps.to_string();
+        let signature_type = poly_signature_type();
 
-        // Use references for EIP712 signing 
+        // Use references for EIP712 signing
         let data = OrderData {
             maker: &self.inner.funder,
             taker: ZERO_ADDRESS,
@@ -1662,7 +1856,7 @@ impl SharedAsyncClient {
             nonce: "0",
             signer: &self.inner.wallet_address_str,
             expiration: "0",
-            signature_type: 1,
+            signature_type,
             salt,
         };
         let exchange = get_exchange_address(self.chain_id, neg_risk)?;
@@ -1685,12 +1879,11 @@ impl SharedAsyncClient {
                 nonce: "0".to_string(),
                 fee_rate_bps: fee_rate_bps_str,
                 side: side_code,
-                signature_type: 1,
+                signature_type,
             },
             signature: format!("0x{}", sig),
         })
     }
-
 }
 
 /// Async fill result
@@ -1702,4 +1895,64 @@ pub struct PolyFillAsync {
     /// True when fill_cost is reconciled from trades (not the order limit price).
     pub fill_cost_is_actual: bool,
     pub associate_trades: Vec<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod order_math_tests {
+    use super::*;
+
+    #[test]
+    fn price_to_bps_rounds_to_tick() {
+        assert_eq!(price_to_bps(0.55), 5500);
+        assert_eq!(price_to_bps(0.01), 100);
+        assert_eq!(price_to_bps(0.99), 9900);
+    }
+
+    #[test]
+    fn share_quantization_4dp_ceil_and_2dp_floor() {
+        // Doc examples: 12.34567 → 12.3457 (4dp ceil) / 12.34 (2dp floor)
+        assert_eq!(size_to_share_micro_4dp_ceil(12.34567), 12_345_700);
+        assert_eq!(size_to_share_micro_2dp_floor(12.34567), 12_340_000);
+        // Fractional fill from the Feb 13 logs: selling back 23.145453 shares
+        assert_eq!(size_to_share_micro_2dp_floor(23.145453), 23_140_000);
+        // Whole sizes are unchanged
+        assert_eq!(size_to_share_micro_4dp_ceil(19.0), 19_000_000);
+        assert_eq!(size_to_share_micro_2dp_floor(19.0), 19_000_000);
+        // Negative/zero never panic and never go below zero
+        assert_eq!(size_to_share_micro_4dp_ceil(-1.0), 0);
+        assert_eq!(size_to_share_micro_2dp_floor(0.0), 0);
+    }
+
+    #[test]
+    fn buy_amounts_meet_api_quantization_rules() {
+        // 19 shares @ 55c: exact notional, no rounding needed
+        let (side, maker, taker) = get_order_amounts_buy(19_000_000, 5500);
+        assert_eq!(side, 0);
+        assert_eq!(taker, 19_000_000);
+        assert_eq!(maker, 10_450_000); // $10.45
+                                       // makerAmount must always be a multiple of 10_000 (2dp USDC)
+        assert_eq!(maker % 10_000, 0);
+
+        // 3 shares @ 33.3c: notional 99.9c rounds *up* to $1.00 (ceil keeps FOK marketable)
+        let (_, maker, _) = get_order_amounts_buy(3_000_000, 3330);
+        assert_eq!(maker, 1_000_000);
+    }
+
+    #[test]
+    fn sell_amounts_floor_usdc() {
+        // 5.5 shares @ 62c → $3.41 exactly, floored to 2dp
+        let (side, maker, taker) = get_order_amounts_sell(5_500_000, 6200);
+        assert_eq!(side, 1);
+        assert_eq!(maker, 5_500_000);
+        assert_eq!(taker, 3_410_000);
+        assert_eq!(taker % 10_000, 0);
+    }
+
+    #[test]
+    fn price_valid_enforces_tick_bounds() {
+        assert!(!price_valid(99)); // below 1c
+        assert!(price_valid(100));
+        assert!(price_valid(9900));
+        assert!(!price_valid(9901)); // above 99c
+    }
 }

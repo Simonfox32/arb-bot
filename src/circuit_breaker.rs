@@ -13,19 +13,19 @@ use tracing::{error, info};
 pub struct CircuitBreakerConfig {
     /// Maximum position size per market (in contracts)
     pub max_position_per_market: i64,
-    
+
     /// Maximum total position across all markets (in contracts)
     pub max_total_position: i64,
-    
+
     /// Maximum daily loss (in dollars) before halting
     pub max_daily_loss: f64,
-    
+
     /// Maximum number of consecutive errors before halting
     pub max_consecutive_errors: u32,
-    
+
     /// Cooldown period after a trip (seconds)
     pub cooldown_secs: u64,
-    
+
     /// Whether circuit breakers are enabled
     pub enabled: bool,
 }
@@ -37,27 +37,27 @@ impl CircuitBreakerConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(50000),
-            
+
             max_total_position: std::env::var("CB_MAX_TOTAL_POSITION")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100000),
-            
+
             max_daily_loss: std::env::var("CB_MAX_DAILY_LOSS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500.0),
-            
+
             max_consecutive_errors: std::env::var("CB_MAX_CONSECUTIVE_ERRORS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5),
-            
+
             cooldown_secs: std::env::var("CB_COOLDOWN_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(300), // 5 minutes default
-            
+
             enabled: std::env::var("CB_ENABLED")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(true), // Enabled by default for safety
@@ -68,21 +68,46 @@ impl CircuitBreakerConfig {
 /// Reason why circuit breaker was tripped
 #[derive(Debug, Clone, PartialEq)]
 pub enum TripReason {
-    MaxPositionPerMarket { market: String, position: i64, limit: i64 },
-    MaxTotalPosition { position: i64, limit: i64 },
-    MaxDailyLoss { loss: f64, limit: f64 },
-    ConsecutiveErrors { count: u32, limit: u32 },
+    MaxPositionPerMarket {
+        market: String,
+        position: i64,
+        limit: i64,
+    },
+    MaxTotalPosition {
+        position: i64,
+        limit: i64,
+    },
+    MaxDailyLoss {
+        loss: f64,
+        limit: f64,
+    },
+    ConsecutiveErrors {
+        count: u32,
+        limit: u32,
+    },
     ManualHalt,
 }
 
 impl std::fmt::Display for TripReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TripReason::MaxPositionPerMarket { market, position, limit } => {
-                write!(f, "Max position per market: {} has {} contracts (limit: {})", market, position, limit)
+            TripReason::MaxPositionPerMarket {
+                market,
+                position,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "Max position per market: {} has {} contracts (limit: {})",
+                    market, position, limit
+                )
             }
             TripReason::MaxTotalPosition { position, limit } => {
-                write!(f, "Max total position: {} contracts (limit: {})", position, limit)
+                write!(
+                    f,
+                    "Max total position: {} contracts (limit: {})",
+                    position, limit
+                )
             }
             TripReason::MaxDailyLoss { loss, limit } => {
                 write!(f, "Max daily loss: ${:.2} (limit: ${:.2})", loss, limit)
@@ -107,7 +132,6 @@ pub struct MarketPosition {
 }
 
 impl MarketPosition {
-    
     pub fn total_contracts(&self) -> i64 {
         self.kalshi_yes + self.kalshi_no + self.poly_yes + self.poly_no
     }
@@ -116,22 +140,22 @@ impl MarketPosition {
 /// Circuit breaker state
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
-    
+
     /// Whether trading is currently halted
     halted: AtomicBool,
-    
+
     /// When the circuit breaker was tripped
     tripped_at: RwLock<Option<Instant>>,
-    
+
     /// Reason for trip
     trip_reason: RwLock<Option<TripReason>>,
-    
+
     /// Consecutive error count
     consecutive_errors: AtomicI64,
-    
+
     /// Daily P&L tracking (in cents)
     daily_pnl_cents: AtomicI64,
-    
+
     /// Positions per market
     positions: RwLock<std::collections::HashMap<String, MarketPosition>>,
 }
@@ -140,12 +164,21 @@ impl CircuitBreaker {
     pub fn new(config: CircuitBreakerConfig) -> Self {
         info!("[CB] Circuit breaker initialized:");
         info!("[CB]   Enabled: {}", config.enabled);
-        info!("[CB]   Max position per market: {} contracts", config.max_position_per_market);
-        info!("[CB]   Max total position: {} contracts", config.max_total_position);
+        info!(
+            "[CB]   Max position per market: {} contracts",
+            config.max_position_per_market
+        );
+        info!(
+            "[CB]   Max total position: {} contracts",
+            config.max_total_position
+        );
         info!("[CB]   Max daily loss: ${:.2}", config.max_daily_loss);
-        info!("[CB]   Max consecutive errors: {}", config.max_consecutive_errors);
+        info!(
+            "[CB]   Max consecutive errors: {}",
+            config.max_consecutive_errors
+        );
         info!("[CB]   Cooldown: {}s", config.cooldown_secs);
-        
+
         Self {
             config,
             halted: AtomicBool::new(false),
@@ -156,7 +189,7 @@ impl CircuitBreaker {
             positions: RwLock::new(std::collections::HashMap::new()),
         }
     }
-    
+
     /// Check if we can execute a trade for a specific market
     pub async fn can_execute(&self, market_id: &str, contracts: i64) -> Result<(), TripReason> {
         if !self.config.enabled {
@@ -209,38 +242,52 @@ impl CircuitBreaker {
             self.trip(reason.clone()).await;
             return Err(reason);
         }
-        
+
         Ok(())
     }
-    
+
     /// Record a successful execution
-    pub async fn record_success(&self, market_id: &str, kalshi_contracts: i64, poly_contracts: i64, pnl: f64) {
+    pub async fn record_success(
+        &self,
+        market_id: &str,
+        kalshi_contracts: i64,
+        poly_contracts: i64,
+        pnl: f64,
+    ) {
         // Reset consecutive errors
         self.consecutive_errors.store(0, Ordering::SeqCst);
-        
+
         // Update P&L
         let pnl_cents = (pnl * 100.0) as i64;
         self.daily_pnl_cents.fetch_add(pnl_cents, Ordering::SeqCst);
-        
+
         // Update positions
         let mut positions = self.positions.write().await;
         let pos = positions.entry(market_id.to_string()).or_default();
         pos.kalshi_yes += kalshi_contracts;
         pos.poly_no += poly_contracts;
     }
-    
+
+    /// Record realized P&L in cents (negative = loss) from unwinds, auto-closes and
+    /// buy-backs. These losses previously bypassed the breaker entirely, so the
+    /// daily-loss limit could never trip on the dominant loss source.
+    pub fn record_realized_pnl_cents(&self, pnl_cents: i64) {
+        self.daily_pnl_cents.fetch_add(pnl_cents, Ordering::SeqCst);
+    }
+
     /// Record an error
     pub async fn record_error(&self) {
         let errors = self.consecutive_errors.fetch_add(1, Ordering::SeqCst) + 1;
-        
+
         if errors >= self.config.max_consecutive_errors as i64 {
             self.trip(TripReason::ConsecutiveErrors {
                 count: errors as u32,
                 limit: self.config.max_consecutive_errors,
-            }).await;
+            })
+            .await;
         }
     }
-    
+
     /// Trip the circuit breaker
     pub async fn trip(&self, reason: TripReason) {
         if !self.config.enabled {
@@ -257,5 +304,41 @@ impl CircuitBreaker {
         // Exit the process immediately
         std::process::exit(1);
     }
-    
+}
+
+#[cfg(test)]
+mod pnl_tests {
+    use super::*;
+
+    fn test_config() -> CircuitBreakerConfig {
+        CircuitBreakerConfig {
+            max_position_per_market: 100,
+            max_total_position: 200,
+            max_daily_loss: 50.0,
+            max_consecutive_errors: 3,
+            cooldown_secs: 60,
+            enabled: true,
+        }
+    }
+
+    /// Regression: unwind losses used to bypass the breaker entirely (only
+    /// record_success fed daily_pnl_cents), so CB_MAX_DAILY_LOSS could never trip.
+    #[tokio::test]
+    async fn unwind_losses_accumulate_into_daily_pnl() {
+        let cb = CircuitBreaker::new(test_config());
+        cb.record_success("mkt", 5, 5, 0.20).await; // +20c clean win
+        cb.record_realized_pnl_cents(-210); // failed-hedge unwind
+        cb.record_realized_pnl_cents(-288); // another one
+        assert_eq!(cb.daily_pnl_cents.load(Ordering::SeqCst), 20 - 210 - 288);
+    }
+
+    #[test]
+    fn accumulated_losses_cross_the_daily_limit() {
+        let cb = CircuitBreaker::new(test_config());
+        for _ in 0..18 {
+            cb.record_realized_pnl_cents(-288); // 18 × -$2.88 = -$51.84
+        }
+        let daily_loss = -cb.daily_pnl_cents.load(Ordering::SeqCst) as f64 / 100.0;
+        assert!(daily_loss > cb.config.max_daily_loss);
+    }
 }
