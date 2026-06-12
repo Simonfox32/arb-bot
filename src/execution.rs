@@ -358,6 +358,34 @@ struct ShadowPnl {
     loss_cents: AtomicI64,   // sum of |negative| trade outcomes
     paper: Mutex<PaperAccount>,
     write_lock: Mutex<()>,
+    // Reject aggregation: candidate rejects fire ~100x/sec on crypto WS ticks;
+    // writing a row each ballooned the P&L file to 130MB/day. Buckets keyed by
+    // (reason, stage, league) flush as one summary row per flush interval.
+    reject_agg: Mutex<HashMap<(String, String, String), RejectBucket>>,
+    reject_last_flush: Mutex<Instant>,
+}
+
+#[derive(Default)]
+struct RejectBucket {
+    count: i64,
+    contracts_total: i64,
+    sample_market: String,
+    sample_detail: Option<serde_json::Value>,
+    best_would_profit_cents: i16,
+}
+
+/// EXEC_SHADOW_REJECT_ROWS: "summary" (default) = one row per reason/league per
+/// flush window; "all" = legacy row-per-reject; "off" = counters only.
+fn shadow_reject_row_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        std::env::var("EXEC_SHADOW_REJECT_ROWS").unwrap_or_else(|_| "summary".to_string())
+    })
+    .as_str()
+}
+
+fn shadow_reject_flush_secs() -> u64 {
+    env_i64("EXEC_SHADOW_REJECT_FLUSH_SECS", 60).max(5) as u64
 }
 
 impl Default for ShadowPnl {
@@ -372,6 +400,8 @@ impl Default for ShadowPnl {
             loss_cents: AtomicI64::new(0),
             paper: Mutex::new(PaperAccount::from_env()),
             write_lock: Mutex::new(()),
+            reject_agg: Mutex::new(HashMap::new()),
+            reject_last_flush: Mutex::new(Instant::now()),
         }
     }
 }
@@ -503,6 +533,29 @@ struct PaperAccount {
     insufficient_balance: i64,
     hedge_failed: i64,
     hedged: i64,
+    // Open hedged positions: locked capital returns (plus the guaranteed
+    // 100c/contract payout) when the market settles, recycling the bankroll.
+    // Without this the $20/$20 account starved ~3 minutes into a session.
+    open_lots: Vec<PaperLot>,
+    settled: i64,
+    settled_returned_cents: i64,
+}
+
+struct PaperLot {
+    settle_at_ms: u64,
+    poly_locked_cents: i64,
+    kalshi_locked_cents: i64,
+    payout_cents: i64, // 100c * contracts: a hedged YES+NO pair always pays out
+}
+
+/// How long paper capital stays locked. Crypto 15m windows resolve fast;
+/// sports games take hours. Real settlement detection isn't modeled.
+fn paper_settle_secs_for_league(league: &str) -> u64 {
+    if crate::discovery::coin_config(league).is_some() {
+        env_i64("EXEC_PAPER_SETTLE_CRYPTO_SECS", 900).max(0) as u64
+    } else {
+        env_i64("EXEC_PAPER_SETTLE_SPORTS_SECS", 4 * 3600).max(0) as u64
+    }
 }
 
 impl PaperAccount {
@@ -520,6 +573,9 @@ impl PaperAccount {
             insufficient_balance: 0,
             hedge_failed: 0,
             hedged: 0,
+            open_lots: Vec::new(),
+            settled: 0,
+            settled_returned_cents: 0,
         }
     }
 
@@ -537,7 +593,33 @@ impl PaperAccount {
             "rejected": self.rejected,
             "preflight_failed": self.preflight_failed,
             "insufficient_balance": self.insufficient_balance,
+            "open_lots": self.open_lots.len(),
+            "settled": self.settled,
+            "settled_returned_cents": self.settled_returned_cents,
         })
+    }
+
+    /// Release every lot whose settlement time has passed: locked capital comes
+    /// back and the guaranteed payout surplus is split evenly across venues
+    /// (in reality one venue pays the full 100c/contract and the trader
+    /// rebalances; the even split models the long-run average).
+    fn settle_due(&mut self, now_ms: u64) {
+        let mut i = 0;
+        while i < self.open_lots.len() {
+            if self.open_lots[i].settle_at_ms <= now_ms {
+                let lot = self.open_lots.swap_remove(i);
+                let cost = lot.poly_locked_cents + lot.kalshi_locked_cents;
+                let surplus = (lot.payout_cents - cost).max(0);
+                self.poly_locked_cents -= lot.poly_locked_cents;
+                self.kalshi_locked_cents -= lot.kalshi_locked_cents;
+                self.poly_cash_cents += lot.poly_locked_cents + surplus / 2;
+                self.kalshi_cash_cents += lot.kalshi_locked_cents + (surplus - surplus / 2);
+                self.settled += 1;
+                self.settled_returned_cents += lot.poly_locked_cents + lot.kalshi_locked_cents + surplus;
+            } else {
+                i += 1;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -551,7 +633,10 @@ impl PaperAccount {
         kalshi_cost_per_contract: i64,
         live_poly_balance_cents: i64,
         live_kalshi_balance_cents: i64,
+        league: &str,
+        now_ms: u64,
     ) -> PaperApplyResult {
+        self.settle_due(now_ms);
         if !self.enabled {
             return PaperApplyResult {
                 outcome: requested_outcome.to_string(),
@@ -603,6 +688,13 @@ impl PaperAccount {
             self.kalshi_locked_cents += kalshi_needed;
             self.expected_net_cents += requested_pnl_cents;
             self.hedged += 1;
+            self.open_lots.push(PaperLot {
+                settle_at_ms: now_ms
+                    + paper_settle_secs_for_league(league).saturating_mul(1000),
+                poly_locked_cents: poly_needed,
+                kalshi_locked_cents: kalshi_needed,
+                payout_cents: 100 * contracts.max(0),
+            });
             return PaperApplyResult {
                 outcome: requested_outcome.to_string(),
                 pnl_cents: requested_pnl_cents,
@@ -870,9 +962,52 @@ impl ExecutionEngine {
         if !self.shadow_mode {
             return;
         }
-        let _write_guard = self.shadow_pnl.write_lock.lock().await;
         let skipped = self.shadow_pnl.skipped.fetch_add(1, Ordering::Relaxed) + 1;
         let rejected = self.shadow_pnl.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+
+        match shadow_reject_row_mode() {
+            "off" => return,
+            "all" => {} // legacy: one row per reject, below
+            _ => {
+                // summary mode (default): aggregate, flush periodically
+                {
+                    let mut agg = self.shadow_pnl.reject_agg.lock().await;
+                    let bucket = agg
+                        .entry((
+                            reason.to_string(),
+                            stage.to_string(),
+                            pair.league.to_string(),
+                        ))
+                        .or_default();
+                    bucket.count += 1;
+                    bucket.contracts_total += contracts.max(0);
+                    if bucket.sample_market.is_empty() || detail.is_some() {
+                        bucket.sample_market = pair.description.to_string();
+                    }
+                    if detail.is_some() {
+                        bucket.sample_detail = detail;
+                    }
+                    if profit_cents > bucket.best_would_profit_cents {
+                        bucket.best_would_profit_cents = profit_cents;
+                    }
+                }
+                let flush_due = {
+                    let mut last = self.shadow_pnl.reject_last_flush.lock().await;
+                    if last.elapsed() >= Duration::from_secs(shadow_reject_flush_secs()) {
+                        *last = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if flush_due {
+                    self.flush_reject_summaries().await;
+                }
+                return;
+            }
+        }
+
+        let _write_guard = self.shadow_pnl.write_lock.lock().await;
         let trades = self.shadow_pnl.trades.load(Ordering::Relaxed);
         let filled = self.shadow_pnl.hedge_filled.load(Ordering::Relaxed);
         let failed = self.shadow_pnl.hedge_failed.load(Ordering::Relaxed);
@@ -917,6 +1052,62 @@ impl ExecutionEngine {
         });
         if let Err(e) = append_shadow_jsonl(&pnl_path, row) {
             warn!("[SHADOW] failed to write {}: {}", pnl_path, e);
+        }
+    }
+
+    /// Drain the reject buckets into one summary row per (reason, stage, league).
+    /// Counts are exact; `sample_*` fields carry one representative market and,
+    /// where the reject produced structured math (min-notional/min-depth), the
+    /// most recent reject_detail for that bucket.
+    async fn flush_reject_summaries(&self) {
+        let buckets: Vec<((String, String, String), RejectBucket)> = {
+            let mut agg = self.shadow_pnl.reject_agg.lock().await;
+            agg.drain().collect()
+        };
+        if buckets.is_empty() {
+            return;
+        }
+        let _write_guard = self.shadow_pnl.write_lock.lock().await;
+        let trades = self.shadow_pnl.trades.load(Ordering::Relaxed);
+        let skipped = self.shadow_pnl.skipped.load(Ordering::Relaxed);
+        let rejected = self.shadow_pnl.rejected.load(Ordering::Relaxed);
+        let filled = self.shadow_pnl.hedge_filled.load(Ordering::Relaxed);
+        let failed = self.shadow_pnl.hedge_failed.load(Ordering::Relaxed);
+        let profit = self.shadow_pnl.profit_cents.load(Ordering::Relaxed);
+        let loss = self.shadow_pnl.loss_cents.load(Ordering::Relaxed);
+        let paper_snapshot = self.shadow_pnl.paper.lock().await.snapshot();
+        let pnl_path = std::env::var("EXEC_SHADOW_PNL_FILE")
+            .unwrap_or_else(|_| "shadow_pnl.jsonl".to_string());
+        let ts = crate::types::unix_time_ms();
+        for ((reason, stage, league), bucket) in buckets {
+            let row = serde_json::json!({
+                "ts_ms": ts,
+                "event": "candidate_rejects_summary",
+                "window_secs": shadow_reject_flush_secs(),
+                "reject_reason": reason,
+                "reject_stage": stage,
+                "league": league,
+                "count": bucket.count,
+                "contracts_total": bucket.contracts_total,
+                "best_would_profit_cents_per_contract": bucket.best_would_profit_cents,
+                "sample_market": bucket.sample_market,
+                "sample_detail": bucket.sample_detail,
+                "paper": paper_snapshot.clone(),
+                "cumulative": {
+                    "trades": trades,
+                    "skipped": skipped,
+                    "rejected": rejected,
+                    "hedge_filled": filled,
+                    "hedge_failed": failed,
+                    "hedge_fill_rate": if trades > 0 { filled as f64 / trades as f64 } else { 0.0 },
+                    "profit_cents": profit,
+                    "loss_cents": loss,
+                    "net_cents": profit - loss,
+                },
+            });
+            if let Err(e) = append_shadow_jsonl(&pnl_path, row) {
+                warn!("[SHADOW] failed to write {}: {}", pnl_path, e);
+            }
         }
     }
 
@@ -1303,6 +1494,8 @@ impl ExecutionEngine {
                     selected_kalshi_cost_per_contract,
                     live_poly_balance_cents,
                     live_kalshi_balance_cents,
+                    &league,
+                    crate::types::unix_time_ms(),
                 )
             };
 
@@ -7045,19 +7238,22 @@ mod sizing_tests {
             insufficient_balance: 0,
             hedge_failed: 0,
             hedged: 0,
+            open_lots: Vec::new(),
+            settled: 0,
+            settled_returned_cents: 0,
         }
     }
 
     #[test]
     fn paper_account_locks_cash_and_rejects_when_bankroll_is_used() {
         let mut paper = test_paper_account(false);
-        let first = paper.apply("hedge_filled", 50, 20, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX);
+        let first = paper.apply("hedge_filled", 50, 20, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000);
         assert!(!first.rejected);
         assert_eq!(paper.poly_cash_cents, 1_000);
         assert_eq!(paper.kalshi_cash_cents, 1_100);
         assert_eq!(paper.expected_net_cents, 50);
 
-        let second = paper.apply("hedge_filled", 50, 30, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX);
+        let second = paper.apply("hedge_filled", 50, 30, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000);
         assert!(second.rejected);
         assert_eq!(second.outcome, "paper_insufficient_balance");
         assert_eq!(paper.rejected, 1);
@@ -7066,7 +7262,7 @@ mod sizing_tests {
     #[test]
     fn paper_account_live_preflight_rejects_unknown_balance() {
         let mut paper = test_paper_account(true);
-        let result = paper.apply("hedge_filled", 20, 10, PaperVenue::Kalshi, 50, 45, i64::MAX, 10_000);
+        let result = paper.apply("hedge_filled", 20, 10, PaperVenue::Kalshi, 50, 45, i64::MAX, 10_000, "nba", 1_000);
         assert!(result.rejected);
         assert_eq!(result.outcome, "preflight_failed");
         assert_eq!(paper.preflight_failed, 1);
@@ -7077,7 +7273,7 @@ mod sizing_tests {
         // Preflight rejection: balances and expected P&L untouched.
         let mut paper = test_paper_account(true);
         let result =
-            paper.apply("hedge_filled", 20, 10, PaperVenue::Kalshi, 50, 45, i64::MAX, 10_000);
+            paper.apply("hedge_filled", 20, 10, PaperVenue::Kalshi, 50, 45, i64::MAX, 10_000, "nba", 1_000);
         assert!(result.rejected);
         assert_eq!(result.pnl_cents, 0);
         assert_eq!(paper.poly_cash_cents, 2_000);
@@ -7089,12 +7285,48 @@ mod sizing_tests {
         // Insufficient paper bankroll: same invariants.
         let mut paper = test_paper_account(false);
         let result =
-            paper.apply("hedge_filled", 500, 100, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX);
+            paper.apply("hedge_filled", 500, 100, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000);
         assert!(result.rejected);
         assert_eq!(result.pnl_cents, 0);
         assert_eq!(paper.poly_cash_cents, 2_000);
         assert_eq!(paper.kalshi_cash_cents, 2_000);
         assert_eq!(paper.expected_net_cents, 0);
+    }
+
+    #[test]
+    fn paper_account_settlement_recycles_bankroll() {
+        let mut paper = test_paper_account(false);
+        // 20 contracts @ 50c poly / 45c kalshi: locks 1000c + 900c
+        let r = paper.apply(
+            "hedge_filled", 50, 20, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000,
+        );
+        assert!(!r.rejected);
+        assert_eq!(paper.poly_cash_cents, 1_000);
+        assert_eq!(paper.kalshi_cash_cents, 1_100);
+        assert_eq!(paper.open_lots.len(), 1);
+
+        // Before settlement time nothing is released.
+        paper.settle_due(2_000);
+        assert_eq!(paper.open_lots.len(), 1);
+        assert_eq!(paper.poly_locked_cents, 1_000);
+
+        // At settlement: locked capital returns, payout surplus (2000c payout
+        // - 1900c cost = 100c) splits evenly across venues.
+        let due = paper.open_lots[0].settle_at_ms;
+        paper.settle_due(due);
+        assert_eq!(paper.open_lots.len(), 0);
+        assert_eq!(paper.poly_locked_cents, 0);
+        assert_eq!(paper.kalshi_locked_cents, 0);
+        assert_eq!(paper.poly_cash_cents, 2_050);
+        assert_eq!(paper.kalshi_cash_cents, 2_050);
+        assert_eq!(paper.settled, 1);
+        assert_eq!(paper.settled_returned_cents, 2_000);
+    }
+
+    #[test]
+    fn paper_settle_secs_crypto_faster_than_sports() {
+        assert!(paper_settle_secs_for_league("btc") < paper_settle_secs_for_league("nba"));
+        assert!(paper_settle_secs_for_league("eth") <= 900);
     }
 
     #[test]
