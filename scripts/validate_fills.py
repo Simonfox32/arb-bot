@@ -382,14 +382,30 @@ def trade_prices_for_target(trade: dict[str, Any], target_outcome: str | None) -
     return sorted({cents, 100 - cents})
 
 
+def trade_size(trade: dict[str, Any]) -> float:
+    try:
+        return max(float(trade.get("size") or 0.0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def classify_row(row: AcceptedRow, trades: list[dict[str, Any]]) -> dict[str, Any]:
     ts_sec = int(row.row.get("ts_ms", 0)) // 1000
     start = ts_sec - VALIDATION_WINDOW_SECS
     end = ts_sec + VALIDATION_WINDOW_SECS
     modeled = row.modeled_fill_cents
+    try:
+        contracts = float(row.row.get("contracts") or 0)
+    except (TypeError, ValueError):
+        contracts = 0.0
     window_trades = []
     closest_price = None
     closest_delta = None
+    # A price match alone proves the market touched our price, not that our
+    # whole order could fill there. Sum the printed size at/inside tolerance:
+    # only when it covers our contract count is the modeled fill demonstrably
+    # executable at the traded size.
+    printed_size_at_price = 0.0
 
     for trade in trades:
         try:
@@ -404,16 +420,26 @@ def classify_row(row: AcceptedRow, trades: list[dict[str, Any]]) -> dict[str, An
         window_trades.append(trade)
         if modeled is None:
             continue
+        best_trade_delta = None
         for price in prices:
             delta = abs(price - modeled)
             if closest_delta is None or delta < closest_delta:
                 closest_delta = delta
                 closest_price = price
+            if best_trade_delta is None or delta < best_trade_delta:
+                best_trade_delta = delta
+        if best_trade_delta is not None and best_trade_delta <= PRICE_TOLERANCE_CENTS:
+            printed_size_at_price += trade_size(trade)
 
-    if not window_trades:
+    if modeled is None:
+        classification = "BAD_ROW"
+    elif not window_trades:
         classification = "NO_PRINTS"
     elif closest_delta is not None and closest_delta <= PRICE_TOLERANCE_CENTS:
-        classification = "VALIDATED"
+        if contracts > 0 and printed_size_at_price >= contracts:
+            classification = "VALIDATED_SIZE"
+        else:
+            classification = "VALIDATED_PRICE"
     else:
         classification = "WEAK"
 
@@ -422,6 +448,7 @@ def classify_row(row: AcceptedRow, trades: list[dict[str, Any]]) -> dict[str, An
         "prints_in_window": len(window_trades),
         "closest_print_cents": closest_price,
         "closest_delta_cents": closest_delta,
+        "printed_size_at_price": round(printed_size_at_price, 2),
     }
 
 
@@ -435,23 +462,26 @@ def print_table(results: list[dict[str, Any]], parse_errors: int) -> None:
     by_league: dict[str, Counter[str]] = defaultdict(Counter)
     for result in results:
         by_league[result["league"]][result["classification"]] += 1
-    labels = ["VALIDATED", "WEAK", "NO_PRINTS", "API_ERROR", "BAD_ROW"]
     print(f"Rows written: {OUTPUT_CSV}")
     print(f"Skipped invalid/truncated JSONL lines: {parse_errors}")
     print()
-    print(f"{'league':<8} {'total':>5} {'validated':>10} {'weak':>7} {'no_prints':>10} {'errors':>8} {'valid_rate':>11}")
-    print("-" * 68)
+    print(
+        f"{'league':<8} {'total':>5} {'size_ok':>8} {'price_ok':>9} {'weak':>7} "
+        f"{'no_prints':>10} {'errors':>8} {'size_rate':>10}"
+    )
+    print("-" * 72)
     for league in sorted(by_league):
         counter = by_league[league]
         total = sum(counter.values())
         errors = counter["API_ERROR"] + counter["BAD_ROW"]
         print(
             f"{league:<8} {total:>5} "
-            f"{counter['VALIDATED']:>10} "
+            f"{counter['VALIDATED_SIZE']:>8} "
+            f"{counter['VALIDATED_PRICE']:>9} "
             f"{counter['WEAK']:>7} "
             f"{counter['NO_PRINTS']:>10} "
             f"{errors:>8} "
-            f"{fmt_pct(counter['VALIDATED'], total):>11}"
+            f"{fmt_pct(counter['VALIDATED_SIZE'], total):>10}"
         )
     if not by_league:
         print("(no accepted crypto paper trades found)")
@@ -488,6 +518,7 @@ def validate(pnl_path: Path) -> tuple[list[dict[str, Any]], int]:
                 "prints_in_window": 0,
                 "closest_print_cents": None,
                 "closest_delta_cents": None,
+                "printed_size_at_price": None,
             }
         else:
             classification = classify_row(item, trades)
@@ -513,6 +544,7 @@ def validate(pnl_path: Path) -> tuple[list[dict[str, Any]], int]:
             "prints_in_window": classification["prints_in_window"],
             "closest_print_cents": classification["closest_print_cents"],
             "closest_delta_cents": classification["closest_delta_cents"],
+            "printed_size_at_price": classification["printed_size_at_price"],
             "error": error,
         }
         results.append(row)
@@ -541,6 +573,7 @@ def write_csv(results: list[dict[str, Any]]) -> None:
         "prints_in_window",
         "closest_print_cents",
         "closest_delta_cents",
+        "printed_size_at_price",
         "error",
     ]
     with OUTPUT_CSV.open("w", encoding="utf-8", newline="") as fh:
