@@ -74,6 +74,15 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
   - **Boxing**: 3 Poly events, no date-slug pattern — not worth automation.
 - Script note: Kalshi esports titles use " vs. " (with period) — scripts/seed_team_mappings.py splits on " vs " and must normalize before seeding these.
 
+## Roadmap agreed 2026-06-12 (end of night, priority order)
+1. Analyze overnight run (deduped + conservative fill + $50/$50 + edge_outlier tags): per-league fill rates vs ~58% breakeven; do >=12c edges survive conservative fill?
+2. Fill validation vs real trade prints (Poly + Kalshi public prints) — turns the fill model into measurement
+3. Ping-trade calibration: ~$5 on Poly, fire ~20-30 real 1-contract FOKs where shadow predicts fills, compare predicted vs actual
+4. Move bot to EC2 us-east (latency + always-on; laptop sleep kills runs)
+5. Kalshi depth-aware execution sizing (kalshi_min_depth = #1 reject; sampler already proves depth data exists)
+6. Measured unwind cost from 3500ms book samples (replace assumed 8c constant)
+7. Maker-leg variant (rest maker on first leg, taker hedge on fill) — biggest ceiling, biggest build; ask roommate if this is his approach
+
 ## Still to do / open questions
 - Git: months of work UNCOMMITTED (March WIP + June 10 fixes + June 11 hardening). Commit at checkpoints.
 - Polymarket slug patterns per new league unverified (need actual game-event slugs: wc/wnba/kbo prefixes).
