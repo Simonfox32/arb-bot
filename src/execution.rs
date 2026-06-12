@@ -1176,10 +1176,17 @@ impl ExecutionEngine {
             }
         };
         let detected_at_ms = req.detected_at_ms;
-        let dedupe_secs: u64 = std::env::var("EXEC_SHADOW_PNL_DEDUPE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60);
+        // Crypto: one counted trade per 15m window per coin — a persistent
+        // mispricing inside one window must not be re-counted every cooldown
+        // (real capital is already positioned; CB position caps block re-entry).
+        let dedupe_secs: u64 = if crate::discovery::coin_config(pair.league.as_ref()).is_some() {
+            env_i64("EXEC_SHADOW_PNL_DEDUPE_CRYPTO_SECS", 900).max(0) as u64
+        } else {
+            std::env::var("EXEC_SHADOW_PNL_DEDUPE_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60)
+        };
         let count_for_pnl = if dedupe_secs == 0 {
             true
         } else {
@@ -1393,14 +1400,32 @@ impl ExecutionEngine {
                 })
                 .collect();
 
+            // Conservative fill (default on): a hedge only counts as filled if it
+            // is alive at the decision latency AND still alive at the latest
+            // sample (persistence ≈ proxy for queue position / stale quotes the
+            // book snapshot can't see), and the P&L is scored at the WORSE of
+            // the two sampled prices. Disable with EXEC_SHADOW_CONSERVATIVE_FILL=0.
+            let conservative = env_bool("EXEC_SHADOW_CONSERVATIVE_FILL", true);
+            let last_sample = samples.iter().max_by_key(|s| s.ms);
+            let (eff_alive, eff_score) = if conservative {
+                match last_sample {
+                    Some(last) if last.ms > selected_sample.ms => (
+                        selected_sample.alive && last.alive,
+                        selected_sample.live_score_cents.min(last.live_score_cents),
+                    ),
+                    _ => (selected_sample.alive, selected_sample.live_score_cents),
+                }
+            } else {
+                (selected_sample.alive, selected_sample.live_score_cents)
+            };
             let selected_key = format!("{}|{}", pnl_key, selected_sample.ms);
-            let modeled_failure = selected_sample.alive
-                && shadow_modeled_failure(&selected_key, detected_at_ms, stress_failure_bps);
+            let modeled_failure =
+                eff_alive && shadow_modeled_failure(&selected_key, detected_at_ms, stress_failure_bps);
             let (outcome, pnl_cents) = simulate_shadow_outcome(
-                selected_sample.alive,
+                eff_alive,
                 modeled_failure,
                 est_profit_cents as i64,
-                selected_sample.live_score_cents,
+                eff_score,
                 confirm_score_cents,
                 contracts,
                 unwind_loss_per,
@@ -1553,6 +1578,12 @@ impl ExecutionEngine {
                 "pnl_cents": final_pnl_cents,
                 "raw_outcome": outcome,
                 "raw_pnl_cents": pnl_cents,
+                "est_profit_cents_per_contract": est_profit_cents,
+                // Tag (don't exclude) suspiciously fat edges so P&L can be sliced
+                // with/without them: stale-feed phantoms and genuinely huge edges
+                // (roommate's machine has seen 10c+) look identical until the
+                // conservative fill test separates them.
+                "edge_outlier": (est_profit_cents as i64) >= env_i64("EXEC_SHADOW_EDGE_OUTLIER_CENTS", 12),
                 "paper_rejected": paper_result.rejected,
                 "paper_reject_reason": paper_result.reason,
                 "latency_pnl": latency_pnl,
@@ -1561,6 +1592,7 @@ impl ExecutionEngine {
                     "stress_failure_bps": stress_failure_bps,
                     "unwind_loss_cents_per_contract": unwind_loss_per,
                     "modeled_failure": modeled_failure,
+                    "conservative_fill": conservative,
                 },
                 "paper": paper_snapshot,
                 "cumulative": {
