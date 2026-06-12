@@ -86,6 +86,11 @@ pub struct PolyMarketInfo {
     pub no_token: String,
     pub taker_fee_bps: u16,
     pub price_to_beat: Option<f64>,
+    /// True when the market resolves against its own window-open price
+    /// ("...greater than or equal to the price at the beginning of that range").
+    /// Polymarket dropped the numeric "price to beat" wording from 15m crypto
+    /// markets in 2026; this is the replacement signal for the strike check.
+    pub strike_self_referential: bool,
 }
 
 impl GammaClient {
@@ -155,6 +160,7 @@ impl GammaClient {
             .unwrap_or_default();
         
         let price_to_beat = market.price_to_beat();
+        let strike_self_referential = market.strike_self_referential();
 
         if token_ids.len() >= 2 {
             // Try to align token ordering with outcomes if Gamma provides them.
@@ -179,6 +185,7 @@ impl GammaClient {
                                 no_token: token_ids[ni].clone(),
                                 taker_fee_bps: fee_bps,
                                 price_to_beat,
+                                strike_self_referential,
                             }));
                         }
                     }
@@ -190,6 +197,7 @@ impl GammaClient {
                 no_token: token_ids[1].clone(),
                 taker_fee_bps: fee_bps,
                 price_to_beat,
+                strike_self_referential,
             }))
         } else {
             Ok(None)
@@ -262,6 +270,20 @@ impl GammaMarket {
 
     fn fee_rate_bps(&self) -> Option<u16> {
         Self::parse_fee_bps(self.fee_rate_bps.as_ref())
+    }
+
+    fn strike_self_referential(&self) -> bool {
+        for text in [self.description.as_ref(), self.question.as_ref(), self.subtitle.as_ref()] {
+            if let Some(t) = text {
+                let lower = t.to_lowercase();
+                if lower.contains("price at the beginning of that range")
+                    || lower.contains("price at the beginning of the range")
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn price_to_beat(&self) -> Option<f64> {

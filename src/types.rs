@@ -66,7 +66,10 @@ pub struct MarketPair {
     pub team_suffix: Option<Arc<str>>,
 }
 
-/// Fast, lock-free routing for the BTC 15m market during hot swaps.
+/// Number of 15m crypto coin router slots (btc/eth/sol/xrp/doge + headroom).
+pub const MAX_COIN_ROUTERS: usize = 8;
+
+/// Fast, lock-free routing for one coin's 15m market during hot swaps.
 #[derive(Debug)]
 pub struct BtcRouter {
     enabled: AtomicBool,
@@ -725,7 +728,8 @@ pub struct GlobalState {
 
     /// O(1) lookup map: pre-hashed Polymarket NO token → market_id
     pub poly_no_to_id: RwLock<FxHashMap<u64, u16>>,
-    pub btc_router: Arc<BtcRouter>,
+    /// One hot-swap router per 15m crypto market (slot assigned at startup).
+    pub coin_routers: Vec<Arc<BtcRouter>>,
 }
 
 impl GlobalState {
@@ -741,7 +745,7 @@ impl GlobalState {
             kalshi_to_id: RwLock::new(FxHashMap::default()),
             poly_yes_to_id: RwLock::new(FxHashMap::default()),
             poly_no_to_id: RwLock::new(FxHashMap::default()),
-            btc_router: Arc::new(BtcRouter::new()),
+            coin_routers: (0..MAX_COIN_ROUTERS).map(|_| Arc::new(BtcRouter::new())).collect(),
         }
     }
 
@@ -785,7 +789,7 @@ impl GlobalState {
         if let Some(id) = self.kalshi_to_id.read().unwrap().get(&hash).copied() {
             return Some(id);
         }
-        self.btc_router.match_kalshi(hash)
+        self.coin_routers.iter().find_map(|r| r.match_kalshi(hash))
     }
 
     #[inline(always)]
@@ -796,11 +800,13 @@ impl GlobalState {
         if let Some(&id) = self.poly_no_to_id.read().unwrap().get(&hash) {
             return Some((id, false));
         }
-        if let Some(id) = self.btc_router.match_poly_yes(hash) {
-            return Some((id, true));
-        }
-        if let Some(id) = self.btc_router.match_poly_no(hash) {
-            return Some((id, false));
+        for router in &self.coin_routers {
+            if let Some(id) = router.match_poly_yes(hash) {
+                return Some((id, true));
+            }
+            if let Some(id) = router.match_poly_no(hash) {
+                return Some((id, false));
+            }
         }
         None
     }

@@ -42,11 +42,33 @@ const DISCOVERY_CACHE_PATH: &str = ".discovery_cache.json";
 /// Cache TTL in seconds (2 hours - new markets appear every ~2 hours)
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 
-const BTC_LEAGUE: &str = "btc";
-const BTC_POLY_PREFIX: &str = "btc";
-const BTC_KALSHI_PREFIX: &str = "KXBTC15M";
-const BTC_WINDOW_SECS: i64 = 15 * 60;
-const BTC_STRIKE_TOLERANCE_DEFAULT: f64 = 1.0;
+const COIN_WINDOW_SECS: i64 = 15 * 60;
+// Default strike tolerance: 1bp of the Kalshi strike (≈ the old $1-on-BTC default),
+// so it scales from BTC ($100k) down to DOGE ($0.x). BTC_STRIKE_TOLERANCE (absolute $)
+// overrides for all coins.
+const COIN_STRIKE_TOLERANCE_BPS: f64 = 0.0001;
+
+/// 15-minute up/down crypto markets that hot-swap each window.
+/// Poly slug prefix == league code (`{league}-updown-15m-{start_ts}`), verified live
+/// 2026-06-11 for all five coins.
+pub(crate) struct CoinConfig {
+    pub league: &'static str,
+    pub kalshi_series: &'static str,
+}
+
+pub(crate) const COIN_CONFIGS: &[CoinConfig] = &[
+    CoinConfig { league: "btc", kalshi_series: "KXBTC15M" },
+    CoinConfig { league: "eth", kalshi_series: "KXETH15M" },
+    CoinConfig { league: "sol", kalshi_series: "KXSOL15M" },
+    CoinConfig { league: "xrp", kalshi_series: "KXXRP15M" },
+    CoinConfig { league: "doge", kalshi_series: "KXDOGE15M" },
+];
+
+pub(crate) fn coin_config(league: &str) -> Option<&'static CoinConfig> {
+    COIN_CONFIGS
+        .iter()
+        .find(|c| c.league.eq_ignore_ascii_case(league))
+}
 
 /// Task for parallel Gamma lookup
 struct GammaLookupTask {
@@ -167,18 +189,15 @@ impl DiscoveryClient {
 
         match cached {
             Some(mut cache) if !cache.is_expired() => {
-                // Cache is fresh - use it directly unless BTC window rolled
-                if btc_enabled(leagues) {
-                    let window = current_btc_window();
-                    let (removed, has_current) = retain_btc_pairs_to_window(&mut cache.pairs, &window);
+                // Cache is fresh - use it directly unless a coin 15m window rolled
+                if any_coin_enabled(leagues) {
+                    let (removed, all_current) =
+                        retain_coin_pairs_to_current_windows(leagues, &mut cache.pairs);
                     if removed {
                         cache.refresh_known_tickers();
                     }
-                    if !has_current {
-                        info!(
-                            "🔄 BTC 15m window updated, refreshing discovery (Kalshi={} Poly={})",
-                            window.kalshi_ticker, window.poly_slug
-                        );
+                    if !all_current {
+                        info!("🔄 Coin 15m window updated, refreshing discovery");
                         return self.discover_incremental(leagues, cache).await;
                     }
                 }
@@ -195,9 +214,9 @@ impl DiscoveryClient {
                 };
             }
             Some(mut cache) => {
-                if btc_enabled(leagues) {
-                    let window = current_btc_window();
-                    let (removed, _has_current) = retain_btc_pairs_to_window(&mut cache.pairs, &window);
+                if any_coin_enabled(leagues) {
+                    let (removed, _all_current) =
+                        retain_coin_pairs_to_current_windows(leagues, &mut cache.pairs);
                     if removed {
                         cache.refresh_known_tickers();
                     }
@@ -285,17 +304,14 @@ impl DiscoveryClient {
 
     /// Incremental discovery - merge cached pairs with newly discovered ones
     async fn discover_incremental(&self, leagues: &[&str], mut cache: DiscoveryCache) -> DiscoveryResult {
-        if btc_enabled(leagues) {
-            let window = current_btc_window();
-            let (removed, has_current) = retain_btc_pairs_to_window(&mut cache.pairs, &window);
+        if any_coin_enabled(leagues) {
+            let (removed, all_current) =
+                retain_coin_pairs_to_current_windows(leagues, &mut cache.pairs);
             if removed {
                 cache.refresh_known_tickers();
             }
-            if !has_current {
-                info!(
-                    "🔄 BTC 15m window requires refresh (Kalshi={} Poly={})",
-                    window.kalshi_ticker, window.poly_slug
-                );
+            if !all_current {
+                info!("🔄 Coin 15m window requires refresh");
             }
         }
 
@@ -335,11 +351,11 @@ impl DiscoveryClient {
 
         // Apply blacklist before saving/returning
         all_pairs = Self::apply_blacklist(all_pairs);
-        if btc_enabled(leagues) {
-            let window = current_btc_window();
-            let (removed, _has_current) = retain_btc_pairs_to_window(&mut all_pairs, &window);
+        if any_coin_enabled(leagues) {
+            let (removed, _all_current) =
+                retain_coin_pairs_to_current_windows(leagues, &mut all_pairs);
             if removed && crate::config::discovery_logging_enabled() {
-                info!("  🔄 Pruned BTC pairs to current window {}", window.kalshi_ticker);
+                info!("  🔄 Pruned coin pairs to current 15m windows");
             }
         }
 
@@ -385,8 +401,8 @@ impl DiscoveryClient {
     async fn discover_league(&self, config: &LeagueConfig, cache: Option<&DiscoveryCache>) -> DiscoveryResult {
         info!("🔍 Discovering {} markets...", config.league_code);
 
-        if config.league_code.eq_ignore_ascii_case(BTC_LEAGUE) {
-            return self.discover_btc_15m(cache).await;
+        if let Some(coin) = coin_config(config.league_code) {
+            return self.discover_coin_15m(coin, cache).await;
         }
 
         // Discover all available market types
@@ -430,14 +446,19 @@ impl DiscoveryClient {
         result
     }
 
-    async fn discover_btc_15m(&self, cache: Option<&DiscoveryCache>) -> DiscoveryResult {
+    async fn discover_coin_15m(
+        &self,
+        coin: &'static CoinConfig,
+        cache: Option<&DiscoveryCache>,
+    ) -> DiscoveryResult {
+        let league = coin.league;
         let mut result = DiscoveryResult::default();
-        let window = current_btc_window();
+        let window = current_coin_window(coin);
 
         if let Some(c) = cache {
-            if c.pairs.iter().any(|p| is_btc_pair(p) && p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)) {
+            if c.pairs.iter().any(|p| is_coin_pair(p, coin) && p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)) {
                 if crate::config::discovery_logging_enabled() {
-                    info!("  ⏩ Skipping BTC {} (already in cache)", window.kalshi_ticker);
+                    info!("  ⏩ Skipping {} {} (already in cache)", league, window.kalshi_ticker);
                 }
                 return result;
             }
@@ -445,8 +466,8 @@ impl DiscoveryClient {
 
         if crate::config::discovery_logging_enabled() {
             info!(
-                "  🔎 BTC 15m window: Poly={} Kalshi={}",
-                window.poly_slug, window.kalshi_ticker
+                "  🔎 {} 15m window: Poly={} Kalshi={}",
+                league, window.poly_slug, window.kalshi_ticker
             );
         }
 
@@ -459,7 +480,7 @@ impl DiscoveryClient {
             let _permit = self.kalshi_semaphore.acquire().await.ok();
             self.kalshi_limiter.until_ready().await;
         }
-        match self.kalshi.get_events(BTC_KALSHI_PREFIX, 50).await {
+        match self.kalshi.get_events(coin.kalshi_series, 50).await {
             Ok(events) => {
                 if let Some(event) = events.iter().find(|e| e.event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)) {
                     kalshi_event_ticker = event.event_ticker.clone();
@@ -479,12 +500,12 @@ impl DiscoveryClient {
                                 kalshi_ready = true;
                                 if crate::config::discovery_logging_enabled() {
                                     info!(
-                                        "  ⚠️ BTC event {} resolved to market {} (no exact ticker match)",
-                                        kalshi_event_ticker, kalshi_market_ticker
+                                        "  ⚠️ {} event {} resolved to market {} (no exact ticker match)",
+                                        league, kalshi_event_ticker, kalshi_market_ticker
                                     );
                                 }
                             } else {
-                                let msg = format!("btc: no markets found for event {}", kalshi_event_ticker);
+                                let msg = format!("{league}: no markets found for event {}", kalshi_event_ticker);
                                 result.errors.push(msg.clone());
                                 if crate::config::discovery_logging_enabled() {
                                     warn!("{}", msg);
@@ -492,7 +513,7 @@ impl DiscoveryClient {
                             }
                         }
                         Err(e) => {
-                            let msg = format!("btc: Kalshi markets lookup failed for {}: {}", kalshi_event_ticker, e);
+                            let msg = format!("{league}: Kalshi markets lookup failed for {}: {}", kalshi_event_ticker, e);
                             result.errors.push(msg.clone());
                             if crate::config::discovery_logging_enabled() {
                                 warn!("{}", msg);
@@ -500,7 +521,7 @@ impl DiscoveryClient {
                         }
                     }
                 } else {
-                    let msg = format!("btc: Kalshi event not found: {}", window.kalshi_ticker);
+                    let msg = format!("{league}: Kalshi event not found: {}", window.kalshi_ticker);
                     result.errors.push(msg.clone());
                     if crate::config::discovery_logging_enabled() {
                         warn!("{}", msg);
@@ -508,7 +529,7 @@ impl DiscoveryClient {
                 }
             }
             Err(e) => {
-                let msg = format!("btc: Kalshi events lookup failed: {}", e);
+                let msg = format!("{league}: Kalshi events lookup failed: {}", e);
                 result.errors.push(msg.clone());
                 if crate::config::discovery_logging_enabled() {
                     warn!("{}", msg);
@@ -530,10 +551,17 @@ impl DiscoveryClient {
                 let allow_missing = std::env::var("BTC_STRIKE_ALLOW_MISSING")
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
+                // Default: 1bp of the Kalshi strike so the tolerance scales from
+                // BTC (~$1 at $100k, the old default) down to XRP/DOGE prices.
+                let relative_default = kalshi_market
+                    .as_ref()
+                    .and_then(|m| m.floor_strike)
+                    .map(|k| (k.abs() * COIN_STRIKE_TOLERANCE_BPS).max(f64::EPSILON))
+                    .unwrap_or(1.0);
                 let strike_tol = std::env::var("BTC_STRIKE_TOLERANCE")
                     .ok()
                     .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(BTC_STRIKE_TOLERANCE_DEFAULT)
+                    .unwrap_or(relative_default)
                     .max(0.0);
 
                 if strike_check_enabled {
@@ -544,7 +572,7 @@ impl DiscoveryClient {
                             let diff = (k - p).abs();
                             if diff > strike_tol {
                                 let msg = format!(
-                                    "btc: strike mismatch (kalshi=${:.2} poly=${:.2} diff=${:.2} > tol=${:.2})",
+                                    "{league}: strike mismatch (kalshi=${:.4} poly=${:.4} diff=${:.4} > tol=${:.4})",
                                     k, p, diff, strike_tol
                                 );
                                 result.errors.push(msg.clone());
@@ -552,10 +580,22 @@ impl DiscoveryClient {
                                 return result;
                             }
                         }
+                        // Polymarket dropped the numeric "price to beat" from 15m
+                        // crypto markets in 2026: the market now resolves against its
+                        // own window-open price — the same reference Kalshi's strike
+                        // pins — so the self-referential wording satisfies the check.
+                        (Some(_), None) if info.strike_self_referential => {
+                            if crate::config::discovery_logging_enabled() {
+                                info!(
+                                    "  ✓ {} strike check: Poly market is self-referential (resolves vs window open)",
+                                    league
+                                );
+                            }
+                        }
                         _ => {
                             if !allow_missing {
                                 let msg = format!(
-                                    "btc: strike missing (kalshi={:?} poly={:?})",
+                                    "{league}: strike missing (kalshi={:?} poly={:?})",
                                     kalshi_strike, poly_strike
                                 );
                                 result.errors.push(msg.clone());
@@ -567,10 +607,10 @@ impl DiscoveryClient {
                 }
 
                 result.pairs.push(MarketPair {
-                    pair_id: format!("btc-{}-{}", window.poly_slug, window.kalshi_ticker).into(),
-                    league: BTC_LEAGUE.into(),
+                    pair_id: format!("{}-{}-{}", league, window.poly_slug, window.kalshi_ticker).into(),
+                    league: league.into(),
                     market_type: MarketType::Moneyline,
-                    description: format!("BTC 15m Up/Down (ends {})", window.end_label).into(),
+                    description: format!("{} 15m Up/Down (ends {})", league.to_uppercase(), window.end_label).into(),
                     kalshi_event_ticker: kalshi_event_ticker.into(),
                     kalshi_market_ticker: kalshi_market_ticker.into(),
                     poly_slug: window.poly_slug.into(),
@@ -583,14 +623,14 @@ impl DiscoveryClient {
                 result.poly_matches = 1;
             }
             Ok(None) => {
-                let msg = format!("btc: Polymarket slug not found: {}", window.poly_slug);
+                let msg = format!("{league}: Polymarket slug not found: {}", window.poly_slug);
                 result.errors.push(msg.clone());
                 if crate::config::discovery_logging_enabled() {
                     warn!("{}", msg);
                 }
             }
             Err(e) => {
-                let msg = format!("btc: Gamma lookup failed for {}: {}", window.poly_slug, e);
+                let msg = format!("{league}: Gamma lookup failed for {}: {}", window.poly_slug, e);
                 result.errors.push(msg.clone());
                 if crate::config::discovery_logging_enabled() {
                     warn!("{}", msg);
@@ -601,8 +641,8 @@ impl DiscoveryClient {
         result
     }
 
-    pub async fn discover_btc_pair(&self) -> Result<Option<MarketPair>> {
-        let result = self.discover_btc_15m(None).await;
+    pub async fn discover_coin_pair(&self, coin: &'static CoinConfig) -> Result<Option<MarketPair>> {
+        let result = self.discover_coin_15m(coin, None).await;
         if !result.errors.is_empty() && crate::config::discovery_logging_enabled() {
             for err in &result.errors {
                 warn!("{}", err);
@@ -1244,19 +1284,47 @@ pub(crate) struct BtcWindow {
     pub end_label: String,
 }
 
-fn btc_enabled(leagues: &[&str]) -> bool {
-    leagues.is_empty() || leagues.iter().any(|l| l.eq_ignore_ascii_case(BTC_LEAGUE))
+fn coin_enabled(leagues: &[&str], coin: &CoinConfig) -> bool {
+    leagues.is_empty() || leagues.iter().any(|l| l.eq_ignore_ascii_case(coin.league))
 }
 
-fn is_btc_pair(pair: &MarketPair) -> bool {
-    pair.league.as_ref().eq_ignore_ascii_case(BTC_LEAGUE)
+fn any_coin_enabled(leagues: &[&str]) -> bool {
+    COIN_CONFIGS.iter().any(|c| coin_enabled(leagues, c))
 }
 
-fn retain_btc_pairs_to_window(pairs: &mut Vec<MarketPair>, window: &BtcWindow) -> (bool, bool) {
+fn is_coin_pair(pair: &MarketPair, coin: &CoinConfig) -> bool {
+    pair.league.as_ref().eq_ignore_ascii_case(coin.league)
+}
+
+/// Prune all enabled coins' pairs to their current 15m windows.
+/// Returns (any_removed, every_enabled_coin_has_a_current_pair).
+fn retain_coin_pairs_to_current_windows(
+    leagues: &[&str],
+    pairs: &mut Vec<MarketPair>,
+) -> (bool, bool) {
+    let mut any_removed = false;
+    let mut all_current = true;
+    for coin in COIN_CONFIGS {
+        if !coin_enabled(leagues, coin) {
+            continue;
+        }
+        let window = current_coin_window(coin);
+        let (removed, has_current) = retain_coin_pairs_to_window(pairs, coin, &window);
+        any_removed |= removed;
+        all_current &= has_current;
+    }
+    (any_removed, all_current)
+}
+
+fn retain_coin_pairs_to_window(
+    pairs: &mut Vec<MarketPair>,
+    coin: &CoinConfig,
+    window: &BtcWindow,
+) -> (bool, bool) {
     let before = pairs.len();
     let mut has_current = false;
     pairs.retain(|p| {
-        if is_btc_pair(p) {
+        if is_coin_pair(p, coin) {
             let keep = p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker);
             if keep {
                 has_current = true;
@@ -1269,21 +1337,21 @@ fn retain_btc_pairs_to_window(pairs: &mut Vec<MarketPair>, window: &BtcWindow) -
     (pairs.len() != before, has_current)
 }
 
-pub(crate) fn current_btc_window() -> BtcWindow {
+pub(crate) fn current_coin_window(coin: &CoinConfig) -> BtcWindow {
     let now = Utc::now();
-    let start_ts = now.timestamp() - (now.timestamp().rem_euclid(BTC_WINDOW_SECS));
+    let start_ts = now.timestamp() - (now.timestamp().rem_euclid(COIN_WINDOW_SECS));
     let start = Utc.timestamp_opt(start_ts, 0).single().unwrap_or_else(Utc::now);
-    btc_window_from_start(start)
+    coin_window_from_start(coin, start)
 }
 
-fn btc_window_from_start(start: chrono::DateTime<Utc>) -> BtcWindow {
+fn coin_window_from_start(coin: &CoinConfig, start: chrono::DateTime<Utc>) -> BtcWindow {
     let start_ts = start.timestamp();
     let end = start + ChronoDuration::minutes(15);
     let end_label = format_kalshi_btc_end_label(end);
     BtcWindow {
         start_ts,
-        poly_slug: format!("{}-updown-15m-{}", BTC_POLY_PREFIX, start_ts),
-        kalshi_ticker: format!("{}-{}", BTC_KALSHI_PREFIX, end_label),
+        poly_slug: format!("{}-updown-15m-{}", coin.league, start_ts),
+        kalshi_ticker: format!("{}-{}", coin.kalshi_series, end_label),
         end_label,
     }
 }
@@ -1699,11 +1767,16 @@ mod tests {
     }
 
     #[test]
-    fn test_btc_window_format() {
+    fn test_coin_window_format() {
         let start = Utc.with_ymd_and_hms(2026, 1, 30, 23, 15, 0).unwrap();
-        let window = btc_window_from_start(start);
+        let window = coin_window_from_start(coin_config("btc").unwrap(), start);
         assert_eq!(window.poly_slug, "btc-updown-15m-1769814900");
         assert_eq!(window.kalshi_ticker, "KXBTC15M-26JAN301830");
+
+        let window = coin_window_from_start(coin_config("eth").unwrap(), start);
+        assert_eq!(window.poly_slug, "eth-updown-15m-1769814900");
+        assert_eq!(window.kalshi_ticker, "KXETH15M-26JAN301830");
+        assert!(coin_config("nba").is_none());
     }
 
     #[test]

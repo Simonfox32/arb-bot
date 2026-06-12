@@ -85,34 +85,45 @@ fn ws_next_backoff_secs(current_backoff: u64, connected_for: std::time::Duration
     }
 }
 
-fn init_btc_router(state: &GlobalState) -> Option<u16> {
+/// Assign a hot-swap router slot to every discovered 15m coin market.
+/// Returns (coin, market_id, router_slot) per coin found.
+fn init_coin_routers(state: &GlobalState) -> Vec<(&'static discovery::CoinConfig, u16, usize)> {
+    let mut assigned = Vec::new();
     for (idx, market) in state.markets.iter().take(state.market_count()).enumerate() {
         if let Some(pair) = market.pair() {
-            if pair.league.eq_ignore_ascii_case("btc") {
-                state.btc_router.update(
+            if let Some(coin) = discovery::coin_config(&pair.league) {
+                let slot = assigned.len();
+                if slot >= state.coin_routers.len() {
+                    warn!("[COIN] No router slot left for {} (max {})", coin.league, state.coin_routers.len());
+                    continue;
+                }
+                state.coin_routers[slot].update(
                     idx as u16,
                     &pair.kalshi_market_ticker,
                     &pair.poly_yes_token,
                     &pair.poly_no_token,
                 );
-                return Some(idx as u16);
+                assigned.push((coin, idx as u16, slot));
             }
         }
     }
-    None
+    assigned
 }
 
-async fn run_btc_hot_swap(
+async fn run_coin_hot_swap(
     state: Arc<GlobalState>,
     discovery: DiscoveryClient,
     poly_async: Arc<SharedAsyncClient>,
     reload_version: Arc<AtomicU64>,
-    btc_market_id: u16,
+    coin: &'static discovery::CoinConfig,
+    market_id: u16,
+    router_slot: usize,
 ) {
-    let mut last_window_start = discovery::current_btc_window().start_ts;
+    let tag = coin.league.to_uppercase();
+    let mut last_window_start = discovery::current_coin_window(coin).start_ts;
 
     loop {
-        let window = discovery::current_btc_window();
+        let window = discovery::current_coin_window(coin);
         let next_boundary = window.start_ts + 15 * 60;
         let now_secs = (crate::types::unix_time_ms() / 1000) as i64;
         if next_boundary > now_secs {
@@ -122,7 +133,7 @@ async fn run_btc_hot_swap(
             .await;
         }
 
-        let target_start = discovery::current_btc_window().start_ts;
+        let target_start = discovery::current_coin_window(coin).start_ts;
         if target_start == last_window_start {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
             continue;
@@ -130,15 +141,15 @@ async fn run_btc_hot_swap(
 
         let mut attempts = 0u32;
         loop {
-            let current_window = discovery::current_btc_window();
+            let current_window = discovery::current_coin_window(coin);
             if current_window.start_ts != target_start {
                 break;
             }
 
-            let maybe_pair = match discovery.discover_btc_pair().await {
+            let maybe_pair = match discovery.discover_coin_pair(coin).await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    warn!("[BTC] Hot swap discovery failed: {}", e);
+                    warn!("[{}] Hot swap discovery failed: {}", tag, e);
                     None
                 }
             };
@@ -147,15 +158,15 @@ async fn run_btc_hot_swap(
                 attempts += 1;
                 if attempts % 10 == 0 {
                     warn!(
-                        "[BTC] Waiting for new window markets ({} attempts)...",
-                        attempts
+                        "[{}] Waiting for new window markets ({} attempts)...",
+                        tag, attempts
                     );
                 }
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                 continue;
             };
 
-            let current_pair = state.markets[btc_market_id as usize].pair();
+            let current_pair = state.markets[market_id as usize].pair();
             if let Some(existing) = current_pair.as_ref() {
                 if existing.kalshi_market_ticker == pair.kalshi_market_ticker {
                     last_window_start = current_window.start_ts;
@@ -167,22 +178,22 @@ async fn run_btc_hot_swap(
             reload_version.fetch_add(1, Ordering::AcqRel);
             tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
 
-            state.markets[btc_market_id as usize].set_pair(Arc::new(pair));
-            state.markets[btc_market_id as usize].reset_books();
+            state.markets[market_id as usize].set_pair(Arc::new(pair));
+            state.markets[market_id as usize].reset_books();
 
-            if let Some(updated) = state.markets[btc_market_id as usize].pair() {
+            if let Some(updated) = state.markets[market_id as usize].pair() {
                 let fee_bps = crate::types::poly_fee_bps_for_pair(&updated);
                 poly_async.cache_fee_rate(&updated.poly_yes_token, fee_bps);
                 poly_async.cache_fee_rate(&updated.poly_no_token, fee_bps);
-                state.btc_router.update(
-                    btc_market_id,
+                state.coin_routers[router_slot].update(
+                    market_id,
                     &updated.kalshi_market_ticker,
                     &updated.poly_yes_token,
                     &updated.poly_no_token,
                 );
                 info!(
-                    "[BTC] Swapped to new 15m window: Kalshi={} Poly={}",
-                    updated.kalshi_market_ticker, updated.poly_slug
+                    "[{}] Swapped to new 15m window: Kalshi={} Poly={}",
+                    tag, updated.kalshi_market_ticker, updated.poly_slug
                 );
             }
 
@@ -634,32 +645,28 @@ async fn main() -> Result<()> {
     }
 
     let ws_reload_version = Arc::new(AtomicU64::new(0));
-    let btc_enabled = enabled_leagues.is_empty()
-        || enabled_leagues
-            .iter()
-            .any(|l| l.eq_ignore_ascii_case("btc"));
-    if btc_enabled {
-        if let Some(btc_market_id) = init_btc_router(&state) {
-            let btc_discovery = DiscoveryClient::new(
-                KalshiApiClient::new(KalshiConfig::from_env()?),
-                TeamCache::load(),
-            );
-            let btc_state = state.clone();
-            let btc_poly = poly_async.clone();
-            let btc_reload = ws_reload_version.clone();
-            tokio::spawn(async move {
-                run_btc_hot_swap(
-                    btc_state,
-                    btc_discovery,
-                    btc_poly,
-                    btc_reload,
-                    btc_market_id,
-                )
-                .await;
-            });
-        } else {
-            warn!("[BTC] Enabled but no BTC market found; hot swap disabled");
-        }
+    // One hot-swap task per discovered 15m coin market (btc/eth/sol/xrp/doge).
+    for (coin, market_id, router_slot) in init_coin_routers(&state) {
+        let coin_discovery = DiscoveryClient::new(
+            KalshiApiClient::new(KalshiConfig::from_env()?),
+            TeamCache::load(),
+        );
+        let coin_state = state.clone();
+        let coin_poly = poly_async.clone();
+        let coin_reload = ws_reload_version.clone();
+        info!("[{}] 15m hot swap active (market_id={}, slot={})", coin.league.to_uppercase(), market_id, router_slot);
+        tokio::spawn(async move {
+            run_coin_hot_swap(
+                coin_state,
+                coin_discovery,
+                coin_poly,
+                coin_reload,
+                coin,
+                market_id,
+                router_slot,
+            )
+            .await;
+        });
     }
 
     let discovery_state = state.clone();

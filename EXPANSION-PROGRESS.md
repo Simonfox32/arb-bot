@@ -50,14 +50,29 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
 - World Cup: Kalshi `KXWCGAME-26JUN11MEXRSA` markets `-MEX/-RSA/-TIE` ↔ Poly event `fifwc-mex-rsa-2026-06-11` markets `...-mex/-rsa/-draw` → EXACTLY the Euro-soccer pattern, poly_prefix `fifwc`. FIFA 3-letter codes both sides, mostly identical lowercased. ⚠️ found one Poly title/code mismatch (`fifwc-ger-kor` titled Germany vs Curaçao) → derive ALL mappings empirically by title matching, never guess.
 - Tier 3 crypto: Kalshi 15M series exist for ETH/SOL/XRP/DOGE/ADA/BCH/BNB/HYPE/NEAR/TON/ZEC. Poly "Ethereum Up or Down" events sampled were 5-MINUTE windows — must verify a 15m Poly series exists per coin (BTC pairing works today, so check how its windows look via discover_btc_pair/current_btc_window).
 
-## Currently working on
-Tier 1 implementation — steps 1–3 DONE (2026-06-11, compile-checked, NOT verified):
-1. ✅ config.rs: wnba/kbo (US-style moneyline) + wc (poly_prefix fifwc, soccer-style) LeagueConfigs added
-2. ✅ discovery.rs: parser strips embedded 4-digit time; doubleheader dup-guard; wnba/kbo in both US-moneyline lists; wnba/kbo/fifwc in requires_cache_match
-3. ✅ kalshi_team_cache.json seeded +67 mappings via scripts/seed_team_mappings.py (0 conflicts; note fifwc kor→cuw / kr→kor trap)
-4. ⬜ NEXT: cargo test (suite not run since discovery.rs edits) + new parser tests; FORCE_DISCOVERY shadow verification (ENABLED_LEAGUES=wnba,kbo,wc), spot-check pair correctness; commit
+## Status (2026-06-11, late session)
+**Tier 1 COMPLETE & VERIFIED** (commits c27643d hardening, 415e1c0 expansion, 18fe5b5 verification):
+- Live FORCE_DISCOVERY run matched 26 pairs: 6 WNBA, 8 KBO, 4 WC games × 3 outcomes (-draw suffix works); 0 NOT FOUND
+- Parser tests added (KBO embedded-time strip; new league tickers) — 65 tests green
+- Cache complete: WC 48/48 teams (usa/bih/civ patched), WNBA 15/15 (min/la provisional — verify when Kalshi opens those events), KBO 10/10
+- Git protected: 3 commits made (first since March)
 
-**Session stopped here 2026-06-11 — full handoff in CODEX-HANDOFF-2026-06-11.md**
+**Tier 3 IMPLEMENTED (multi-coin 15m hot-swap), pending test+verify:**
+- Verified live: Poly has `{coin}-updown-15m-{ts}` for btc/eth/sol/xrp/doge; Kalshi KX{COIN}15M for all five
+- discovery.rs: `CoinConfig` table + `coin_config()`; `discover_coin_15m/pair`, `current_coin_window`, per-coin cache retention; strike tolerance now defaults to 1bp of strike (scales XRP/DOGE; BTC_STRIKE_TOLERANCE env still absolute override)
+- config.rs: eth/sol/xrp/doge LeagueConfigs
+- types.rs: `GlobalState.btc_router` → `coin_routers: Vec<Arc<BtcRouter>>` (8 slots, linear scan in hash-lookup fallback)
+- main.rs: `init_coin_routers()` assigns slots; one `run_coin_hot_swap` task per discovered coin market
+- ⬜ NEXT: cargo test; live check ENABLED_LEAGUES=btc,eth,sol,xrp,doge discovers 5 pairs + hot-swaps at window boundary; commit
+
+**Tier 2 RESEARCHED, implementation deferred** — findings (verified live 2026-06-11):
+- Poly slug prefixes: tennis `atp-/wta-/itf-{surname7}-{surname7}-{date}`; table tennis `wttmen-/wttwom-` (Kalshi: KXITTFMENMATCH/KXITTFWOMENMATCH); cricket `crint-` (internationals, 3-letter country codes) + per-league `cricpsl-/crict20blast-/...`; esports `lol-/cs2-/dota2-`; boxing irregular slugs, ~3 events.
+- Why deferred, per sport:
+  - **Tennis/TT**: Poly codes are 7-char-truncated surnames, players change daily — static team cache doesn't work; needs a new "direct event matching" discovery path (query gamma by tag+date, fuzzy-match Kalshi event titles). Wrong-pair hazard if rushed.
+  - **Esports**: Poly events have 10–17 markets each (match winner + map winners + handicaps); `GammaClient::lookup_market` takes `markets[0]` blindly → would pair Kalshi match-winner against an arbitrary Poly sub-market. Needs market-within-event selection (e.g. find the match-winner market) before it's safe. Kalshi ticker time-strip already handled. Also: Kalshi CS2 open events are tier-3 teams (thin books).
+  - **Cricket**: Kalshi `KXT20MATCH` is a franchise-league catch-all; Poly uses one prefix PER league (crint/cricpsl/...) — doesn't fit one-poly_prefix-per-league LeagueConfig. KXCRICKETT20IMATCH (internationals) currently has zero open events.
+  - **Boxing**: 3 Poly events, no date-slug pattern — not worth automation.
+- Script note: Kalshi esports titles use " vs. " (with period) — scripts/seed_team_mappings.py splits on " vs " and must normalize before seeding these.
 
 ## Still to do / open questions
 - Git: months of work UNCOMMITTED (March WIP + June 10 fixes + June 11 hardening). Commit at checkpoints.
