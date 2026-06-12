@@ -87,7 +87,7 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
 1. Analyze overnight run (deduped + conservative fill + $50/$50 + edge_outlier tags): per-league fill rates vs ~58% breakeven; do >=12c edges survive conservative fill?
 2. Fill validation vs real trade prints (Poly + Kalshi public prints) — turns the fill model into measurement. Crypto/Polymarket side implemented in `scripts/validate_fills.py`; extend to Kalshi/sports after overnight data review if needed.
 3. Ping-trade calibration: ~$5 on Poly, fire ~20-30 real 1-contract FOKs where shadow predicts fills, compare predicted vs actual
-4. Move bot to EC2 us-east (latency + always-on; laptop sleep kills runs)
+4. ✅ DONE 2026-06-12: EC2 eu-west-1 (Ireland, NOT us-east — Poly geo-history + account predates US relaunch; see CLAUDE.md Deployment). ubuntu@54.75.2.211, arb-bot.service, logrotate. Measured: Poly CLOB 44ms from box vs 165ms from laptop (~120ms gained on the hedge leg). Solves laptop-sleep data gaps.
 5. Kalshi depth-aware execution sizing (kalshi_min_depth = #1 reject; sampler already proves depth data exists)
 6. Measured unwind cost from 3500ms book samples (replace assumed 8c constant)
 7. Maker-leg variant (rest maker on first leg, taker hedge on fill) — biggest ceiling, biggest build; ask roommate if this is his approach
