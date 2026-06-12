@@ -36,6 +36,15 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
   (fifa-world-cup 100+, wnba 53, kbo 43, tennis 100+, table-tennis 32 WTT, cricket 100+, esports 100+, boxing 3).
   Kalshi 15M crypto series: BTC, ETH, SOL, XRP, DOGE, ADA, BCH, BNB, HYPE, NEAR, TON, ZEC.
 - (2026-06-11, earlier session) Shadow/paper P&L hardening: see CLAUDE.md Known Issues 2026-06-11 entries.
+- (2026-06-11, overnight tooling branch) Added `scripts/validate_fills.py`, a read-only validator for
+  `paper_trade_accepted` crypto rows in `shadow_pnl_hardened.jsonl`. It reconstructs the 15m coin window
+  using the same slug/ticker convention as `discovery.rs` (`{coin}-updown-15m-{start_ts}`,
+  `KX{COIN}15M-{end_label}`), fetches Gamma condition/token metadata, fetches public Polymarket
+  trade prints, and writes per-row validation to `/tmp/fill_validation.csv`. It tolerates truncated JSONL
+  rows while the bot is running and rate-limits public API calls. Verified against the active live file:
+  9 accepted crypto paper rows, 7 `VALIDATED`, 2 `WEAK`, 0 `NO_PRINTS`, 0 API errors. Weak rows were
+  DOGE and XRP examples where public prints existed in the ±30s window but not within ±1c of the modeled
+  1500ms fill. This is measurement only; it does not prove the strategy is profitable.
 
 ## Discovery mechanics (derived 2026-06-11, needed to add any league)
 - Pairing = deterministic Polymarket slug construction + Gamma lookup: `{poly_prefix}-{poly_team1}-{poly_team2}-{YYYY-MM-DD}` (`build_poly_slug`, discovery.rs:1100). A failed lookup is a safe miss (logged NOT FOUND).
@@ -76,7 +85,7 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
 
 ## Roadmap agreed 2026-06-12 (end of night, priority order)
 1. Analyze overnight run (deduped + conservative fill + $50/$50 + edge_outlier tags): per-league fill rates vs ~58% breakeven; do >=12c edges survive conservative fill?
-2. Fill validation vs real trade prints (Poly + Kalshi public prints) — turns the fill model into measurement
+2. Fill validation vs real trade prints (Poly + Kalshi public prints) — turns the fill model into measurement. Crypto/Polymarket side implemented in `scripts/validate_fills.py`; extend to Kalshi/sports after overnight data review if needed.
 3. Ping-trade calibration: ~$5 on Poly, fire ~20-30 real 1-contract FOKs where shadow predicts fills, compare predicted vs actual
 4. Move bot to EC2 us-east (latency + always-on; laptop sleep kills runs)
 5. Kalshi depth-aware execution sizing (kalshi_min_depth = #1 reject; sampler already proves depth data exists)
