@@ -1,5 +1,7 @@
 # Codex Handoff — 2026-06-11
 
+> **SUPERSEDED (later same session):** the "Stopped exactly here" items were completed — 4 commits made (c27643d, 415e1c0, 18fe5b5, af3f37b), Tier 1 verified live (26 pairs), Tier 3 implemented & verified (5 coins hot-swapping), Tier 2 researched & deferred with rationale. Current state: EXPANSION-PROGRESS.md. Remaining: overnight shadow run + Tier 2 mechanisms + allowance auto-approval + secrets rotation.
+
 Repo: `/Users/simonfox/ec2/Prediction-Market-Arbitrage-Bot-master` (Rust; Kalshi↔Polymarket arbitrage bot).
 Read `~/ec2/CLAUDE.md` first (project conventions, known issues), then `EXPANSION-PROGRESS.md` (live plan/state for the market-expansion work). This file is the session handoff: what was done today, exactly where work stopped, and what to do next.
 
