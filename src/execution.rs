@@ -3146,7 +3146,13 @@ Type: {:?}",
                     },
                 })
             }
-            Err(_e) => {
+            Err(e) => {
+                // Surface the real execution error — previously discarded as `_e`,
+                // which left "Execution failed" with no diagnosable cause.
+                warn!(
+                    "[EXEC] ❌ execution error for {} ({:?}): {:#}",
+                    pair.description, req.arb_type, e
+                );
                 // === PREFLIGHT ANALYTICS: Record error outcome ===
                 let mut final_record = preflight_record.clone();
                 final_record.outcome = TradeOutcome::OrderFailed;
