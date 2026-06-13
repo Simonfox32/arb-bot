@@ -83,7 +83,26 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
   - **Boxing**: 3 Poly events, no date-slug pattern — not worth automation.
 - Script note: Kalshi esports titles use " vs. " (with period) — scripts/seed_team_mappings.py splits on " vs " and must normalize before seeding these.
 
-## ⚠️ BUG found 2026-06-13 (blocks ping calibration — fix before retrying)
+## 🚨 2026-06-13 FIRST REAL-MONEY PING — surfaced a critical naked-position bug (bot STOPPED)
+Timeline of the real-money ping calibration and what it taught us:
+1. **Boundary startup bug** (below) blocked the first attempts (0 pairs in the dead zone). Fixed (c6fe7f6) + verified.
+2. **Execution failed instantly, error discarded** — `Err(_e)` swallowed the cause. Fixed: now logs the real error.
+3. **Real error #1 = config mismatch:** `EXEC_KALSHI_FIRST_MIN_NOTIONAL_CENTS=250` ($2.50) vs the min-notional bump's $1.00 target → 2-contract (~$1.32) orders rejected pre-placement. Lowered to 100 in `.env.ping` to unblock small trades (accepts a ~$0.65 partial-fill naked risk at ping size).
+4. **Then real orders placed** — 10 Kalshi SELL_IOC first-leg orders. Bot logged `filled=0` on all (6 canceled, 4 `executed`).
+5. **🚨 THE BUG (user caught it, not the logs):** those `status=executed` orders ACTUALLY FILLED. Kalshi balance moved **$61.73 → $71.25 (+$9.52)** and positions were open on Kalshi with nothing on Poly. The bot misparsed fills as 0 → never hedged → **naked directional positions** that auto-settled at the 15m window expiry. Won +$9.52 by luck.
+6. **Resolved safely:** positions settled at window expiry; verified flat (0 open, $71.25) via `/tmp/positions.py`. Bot stopped + disabled.
+
+**Lessons (the important ones):**
+- The bot CANNOT read its own Kalshi fills correctly → it silently takes naked positions. **This is the #1 fix before any live trading.** See CLAUDE.md "DO-NOT-RUN-LIVE BLOCKER".
+- Shadow mode's "90% fill rate" measured the Poly hedge (2nd leg) and assumed the Kalshi 1st leg fills. The real 1st-leg fill behavior was never validated until real money — and the validation revealed a parser bug, not the fill rate.
+- Never trust the bot's logs over the exchange account for fills/positions. The user's Kalshi account view was correct; my "no money moved" read of the logs was wrong.
+- SSH to EC2 is flaky; use systemd, not nohup. `pgrep` self-matches its own command line.
+- The circuit breaker and naked-ticker guard did NOT catch this (parser misreport makes both blind). Net real P&L for the night: +$9.52, entirely luck on unhedged bets.
+
+## ✅ BUG FIXED 2026-06-13 (commit c6fe7f6, deployed to EC2)
+Fix shipped: `assign_coin_slots` spawns a hot-swap task for every ENABLED coin (reserving an empty slot via `GlobalState::reserve_coin_slot` for any not discovered at boot), and `run_coin_hot_swap` now does an initial-populate of the current window immediately (retrying through the ~2-min listing lag) instead of waiting for the next boundary. Validated: happy path unchanged (3 coins → 3 tasks → populated), 67 tests pass, and the initial-populate also self-corrects a window roll between discovery and task start. **Ping calibration is now unblocked** — a fresh boot at any time recovers.
+
+## (historical) BUG found 2026-06-13 (blocked ping calibration)
 **Fresh start in the ~2-min window-boundary dead zone → bot stuck inert.** When the bot starts right after a crypto 15m boundary (old markets expired, Kalshi hasn't listed the new window's event yet — observed ~2 min listing lag), discovery returns 0 coin pairs. Because `init_coin_routers`/hot-swap tasks are only spawned for coins discovered AT STARTUP (main.rs), the bot never recovers — it sits with 0 markets forever. The long-running shadow bot never hits this (started mid-window; its hot-swap tasks handle every later roll). 
 - **Symptom:** "Matched market pairs: 0", "Kalshi event not found: KX{COIN}15M-...".
 - **Fix options:** (a) spawn hot-swap tasks for ALL configured coins even if startup discovery finds 0 (let the retry loop populate them); or (b) retry initial coin discovery for N minutes before giving up; or (c) operationally, only start fresh instances mid-window (minutes 3-12 of 15).
@@ -94,7 +113,11 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
 - Venues funded: Poly $7.40, Kalshi $61.73 (live-read confirmed).
 - Blocked by the boundary bug above + flaky SSH to the box. Retry: launch mid-window after the bug fix, watch live, ~15-20 fat-edge pings, compare actual fill rate vs shadow's ~90% prediction.
 
-## Roadmap agreed 2026-06-12 (end of night, priority order)
+## Roadmap (revised 2026-06-13 after the real-money ping)
+0. 🚨 **FIX THE KALSHI FILL PARSER** (kalshi.rs) — `status=executed` returns `filled=0`; bot takes naked positions. Strict do-not-run-live until fixed + re-verified. (CLAUDE.md blocker section has the checklist.)
+1. Re-run the 1-contract ping AFTER the parser fix, watching the Kalshi account directly, to get the TRUE first-leg fill rate (the number shadow mode never measured).
+2. Only then revisit whether the taker-taker edge is real on the actual (parser-correct) fill rate.
+--- prior roadmap (still valid, lower priority) ---
 1. Analyze overnight run (deduped + conservative fill + $50/$50 + edge_outlier tags): per-league fill rates vs ~58% breakeven; do >=12c edges survive conservative fill?
 2. Fill validation vs real trade prints (Poly + Kalshi public prints) — turns the fill model into measurement. Crypto/Polymarket side implemented in `scripts/validate_fills.py`; extend to Kalshi/sports after overnight data review if needed.
 3. Ping-trade calibration: ~$5 on Poly, fire ~20-30 real 1-contract FOKs where shadow predicts fills, compare predicted vs actual
