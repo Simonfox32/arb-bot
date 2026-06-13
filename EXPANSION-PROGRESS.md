@@ -83,6 +83,17 @@ found via API research (see conversation/CLAUDE.md). Shadow pipeline was hardene
   - **Boxing**: 3 Poly events, no date-slug pattern — not worth automation.
 - Script note: Kalshi esports titles use " vs. " (with period) — scripts/seed_team_mappings.py splits on " vs " and must normalize before seeding these.
 
+## ⚠️ BUG found 2026-06-13 (blocks ping calibration — fix before retrying)
+**Fresh start in the ~2-min window-boundary dead zone → bot stuck inert.** When the bot starts right after a crypto 15m boundary (old markets expired, Kalshi hasn't listed the new window's event yet — observed ~2 min listing lag), discovery returns 0 coin pairs. Because `init_coin_routers`/hot-swap tasks are only spawned for coins discovered AT STARTUP (main.rs), the bot never recovers — it sits with 0 markets forever. The long-running shadow bot never hits this (started mid-window; its hot-swap tasks handle every later roll). 
+- **Symptom:** "Matched market pairs: 0", "Kalshi event not found: KX{COIN}15M-...".
+- **Fix options:** (a) spawn hot-swap tasks for ALL configured coins even if startup discovery finds 0 (let the retry loop populate them); or (b) retry initial coin discovery for N minutes before giving up; or (c) operationally, only start fresh instances mid-window (minutes 3-12 of 15).
+- **Impact:** 2026-06-13 ping calibration could not run — kept launching into the dead zone. NO money moved (zero orders ever placed; audited). Shadow bot restored and healthy (207 pairs).
+
+## Ping calibration status (2026-06-13): STAGED, not yet run
+- `~/arb-bot/.env.ping` on EC2: scoped real-money config (btc/eth/sol only, MIN_PROFIT_CENTS=8 fat-only, MAX_CONTRACTS=1, CB_ENABLED=1 CB_MAX_DAILY_LOSS=2, paper off). Inert until launched.
+- Venues funded: Poly $7.40, Kalshi $61.73 (live-read confirmed).
+- Blocked by the boundary bug above + flaky SSH to the box. Retry: launch mid-window after the bug fix, watch live, ~15-20 fat-edge pings, compare actual fill rate vs shadow's ~90% prediction.
+
 ## Roadmap agreed 2026-06-12 (end of night, priority order)
 1. Analyze overnight run (deduped + conservative fill + $50/$50 + edge_outlier tags): per-league fill rates vs ~58% breakeven; do >=12c edges survive conservative fill?
 2. Fill validation vs real trade prints (Poly + Kalshi public prints) — turns the fill model into measurement. Crypto/Polymarket side implemented in `scripts/validate_fills.py`; extend to Kalshi/sports after overnight data review if needed.
