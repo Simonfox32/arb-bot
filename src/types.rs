@@ -826,6 +826,20 @@ impl GlobalState {
         self.next_market_id as usize
     }
 
+    /// Reserve an empty market slot (no pair, no lookup-map entries) for a coin
+    /// whose 15m window isn't listed yet — e.g. a fresh start in the ~2-min
+    /// boundary dead zone. The hot-swap task populates it once the window lists;
+    /// routing for the coin goes through `coin_routers`, not the static maps, so
+    /// an empty slot is inert until populated.
+    pub fn reserve_coin_slot(&mut self) -> Option<u16> {
+        if self.next_market_id as usize >= MAX_MARKETS {
+            return None;
+        }
+        let id = self.next_market_id;
+        self.next_market_id += 1;
+        Some(id)
+    }
+
     pub fn rebuild_indexes(&self) {
         let mut kalshi = self.kalshi_to_id.write().unwrap();
         let mut poly_yes = self.poly_yes_to_id.write().unwrap();

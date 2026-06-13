@@ -85,27 +85,68 @@ fn ws_next_backoff_secs(current_backoff: u64, connected_for: std::time::Duration
     }
 }
 
-/// Assign a hot-swap router slot to every discovered 15m coin market.
-/// Returns (coin, market_id, router_slot) per coin found.
-fn init_coin_routers(state: &GlobalState) -> Vec<(&'static discovery::CoinConfig, u16, usize)> {
+/// Assign a hot-swap router+market slot to every ENABLED 15m coin — whether or
+/// not it was discovered at startup. A coin missing at boot (e.g. fresh start in
+/// the ~2-min window-boundary dead zone) gets a reserved empty slot that its
+/// hot-swap task populates as soon as the window lists. Previously only
+/// discovered coins got tasks, so a boot during the dead zone left the bot
+/// permanently inert with 0 coin markets. Must run during the mutable build
+/// phase (reserving slots needs &mut). Returns (coin, market_id, router_slot).
+fn assign_coin_slots(
+    s: &mut GlobalState,
+    enabled_leagues: &[String],
+) -> Vec<(&'static discovery::CoinConfig, u16, usize)> {
+    let coin_enabled = |lg: &str| {
+        enabled_leagues.is_empty() || enabled_leagues.iter().any(|e| e.eq_ignore_ascii_case(lg))
+    };
     let mut assigned = Vec::new();
-    for (idx, market) in state.markets.iter().take(state.market_count()).enumerate() {
-        if let Some(pair) = market.pair() {
-            if let Some(coin) = discovery::coin_config(&pair.league) {
-                let slot = assigned.len();
-                if slot >= state.coin_routers.len() {
-                    warn!("[COIN] No router slot left for {} (max {})", coin.league, state.coin_routers.len());
-                    continue;
+    for coin in discovery::COIN_CONFIGS {
+        if !coin_enabled(coin.league) {
+            continue;
+        }
+        let router_slot = assigned.len();
+        if router_slot >= s.coin_routers.len() {
+            warn!("[COIN] No router slot left for {} (max {})", coin.league, s.coin_routers.len());
+            break;
+        }
+        // Was this coin already discovered (a real pair added to a slot)?
+        let mut found: Option<u16> = None;
+        for i in 0..s.market_count() {
+            if let Some(p) = s.markets[i].pair() {
+                if p.league.eq_ignore_ascii_case(coin.league) {
+                    found = Some(i as u16);
+                    break;
                 }
-                state.coin_routers[slot].update(
-                    idx as u16,
-                    &pair.kalshi_market_ticker,
-                    &pair.poly_yes_token,
-                    &pair.poly_no_token,
-                );
-                assigned.push((coin, idx as u16, slot));
             }
         }
+        let market_id = match found {
+            Some(id) => {
+                if let Some(p) = s.markets[id as usize].pair() {
+                    s.coin_routers[router_slot].update(
+                        id,
+                        &p.kalshi_market_ticker,
+                        &p.poly_yes_token,
+                        &p.poly_no_token,
+                    );
+                }
+                id
+            }
+            None => match s.reserve_coin_slot() {
+                Some(id) => {
+                    info!(
+                        "[{}] reserved empty slot {} (window not listed yet; hot-swap will populate)",
+                        coin.league.to_uppercase(),
+                        id
+                    );
+                    id
+                }
+                None => {
+                    warn!("[COIN] MAX_MARKETS reached; cannot reserve slot for {}", coin.league);
+                    break;
+                }
+            },
+        };
+        assigned.push((coin, market_id, router_slot));
     }
     assigned
 }
@@ -120,6 +161,48 @@ async fn run_coin_hot_swap(
     router_slot: usize,
 ) {
     let tag = coin.league.to_uppercase();
+
+    // Initial populate: if this slot is empty or holds a stale window (fresh boot,
+    // especially in the boundary dead zone where startup discovery found nothing),
+    // fill the CURRENT window now instead of waiting up to 15 min for the next
+    // boundary. Retries through the ~2-min Kalshi listing lag, but bails if the
+    // window rolls (the main loop then handles the new one). No-op for a coin that
+    // booted already holding its current pair.
+    {
+        let cur = discovery::current_coin_window(coin);
+        let needs = state.markets[market_id as usize]
+            .pair()
+            .map_or(true, |p| !p.kalshi_market_ticker.eq_ignore_ascii_case(&cur.kalshi_ticker));
+        if needs {
+            for _ in 0..30 {
+                if discovery::current_coin_window(coin).start_ts != cur.start_ts {
+                    break; // window rolled; main loop will handle it
+                }
+                match discovery.discover_coin_pair(coin).await {
+                    Ok(Some(pair)) => {
+                        let fee_bps = crate::types::poly_fee_bps_for_pair(&pair);
+                        poly_async.cache_fee_rate(&pair.poly_yes_token, fee_bps);
+                        poly_async.cache_fee_rate(&pair.poly_no_token, fee_bps);
+                        state.markets[market_id as usize].set_pair(Arc::new(pair));
+                        state.markets[market_id as usize].reset_books();
+                        if let Some(p) = state.markets[market_id as usize].pair() {
+                            state.coin_routers[router_slot].update(
+                                market_id,
+                                &p.kalshi_market_ticker,
+                                &p.poly_yes_token,
+                                &p.poly_no_token,
+                            );
+                        }
+                        reload_version.fetch_add(1, Ordering::AcqRel);
+                        info!("[{}] initial populate: {}", tag, cur.kalshi_ticker);
+                        break;
+                    }
+                    _ => tokio::time::sleep(tokio::time::Duration::from_secs(5)).await,
+                }
+            }
+        }
+    }
+
     let mut last_window_start = discovery::current_coin_window(coin).start_ts;
 
     loop {
@@ -515,6 +598,7 @@ async fn main() -> Result<()> {
     }
 
     // Build global state
+    let mut coin_assignments: Vec<(&'static discovery::CoinConfig, u16, usize)> = Vec::new();
     let state = Arc::new({
         let mut s = GlobalState::new();
         for pair in result.pairs {
@@ -523,9 +607,13 @@ async fn main() -> Result<()> {
             poly_async.cache_fee_rate(&pair.poly_no_token, fee_bps);
             s.add_pair(pair);
         }
+        // Reserve a hot-swap slot for every enabled coin (discovered or not) so a
+        // boot in the window-boundary dead zone still recovers.
+        coin_assignments = assign_coin_slots(&mut s, &enabled_leagues);
         info!(
-            "📡 Global state initialized: tracking {} markets",
-            s.market_count()
+            "📡 Global state initialized: tracking {} markets ({} coin hot-swap slots)",
+            s.market_count(),
+            coin_assignments.len()
         );
         s
     });
@@ -646,7 +734,7 @@ async fn main() -> Result<()> {
 
     let ws_reload_version = Arc::new(AtomicU64::new(0));
     // One hot-swap task per discovered 15m coin market (btc/eth/sol/xrp/doge).
-    for (coin, market_id, router_slot) in init_coin_routers(&state) {
+    for (coin, market_id, router_slot) in coin_assignments {
         let coin_discovery = DiscoveryClient::new(
             KalshiApiClient::new(KalshiConfig::from_env()?),
             TeamCache::load(),
