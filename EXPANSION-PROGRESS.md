@@ -115,7 +115,8 @@ Fix shipped: `assign_coin_slots` spawns a hot-swap task for every ENABLED coin (
 
 ## Roadmap (revised 2026-06-14)
 0. ✅ DONE (a9c7647): **Kalshi fill parser fixed** — reads fixed-point `*_fp`/`*_dollars` fields; was returning 0 on filled orders → naked positions. 4 regression tests incl. the real 2.89-partial-fill case; 71 tests pass; deployed to EC2. Reconciled the incident: 4 executed orders that night (13 contracts, $6.41, all naked SOL/ETH NO), settled +$9.52 by luck, now flat.
-0b. ⬜ **NEXT: re-verify with a watched 1-contract ping** — confirm filled orders now hedge (no naked positions) by watching the Kalshi account during the run. Only after this passes is the taker-taker first-leg fill rate measurable for real.
+0b. ✅ DONE (2026-06-14, watched live ping, cost 12¢): fill-parser fix VERIFIED in production — Kalshi `status=executed filled=2` read correctly, bot attempted hedge, and when the hedge failed it UNWOUND the Kalshi leg (no naked position). Balance 71.25→71.13, 0 open. The dangerous naked-position bug is confirmed fixed.
+0c. 🚨 **NEW BLOCKER (found in the same ping): Polymarket rejects every hedge order — `400 {"error":"invalid order version, please use the latest clob-client"}`.** The Poly CLOB order payload/signing version in `polymarket_clob.rs` is outdated vs Poly's current schema. Bot cannot hedge until updated → every Kalshi fill gets unwound at a small loss. Fix requires checking Polymarket's CURRENT CLOB order format/EIP-712 signing (training data may be stale — verify against live py-clob-client / docs). This is the next do-not-run-live blocker.
 1. Re-run the 1-contract ping AFTER the parser fix, watching the Kalshi account directly, to get the TRUE first-leg fill rate (the number shadow mode never measured).
 2. Only then revisit whether the taker-taker edge is real on the actual (parser-correct) fill rate.
 --- prior roadmap (still valid, lower priority) ---
