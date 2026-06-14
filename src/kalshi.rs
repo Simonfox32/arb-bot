@@ -218,6 +218,8 @@ pub struct KalshiOrderResponse {
 pub struct KalshiOrderDetails {
     pub order_id: String,
     pub status: String, // "resting", "canceled", "executed", "pending"
+    // --- Legacy integer fields (pre-2026 fixed-point migration). Kept as a
+    //     fallback; current Kalshi REST responses leave these null. ---
     #[serde(default)]
     pub remaining_count: Option<i64>,
     #[serde(default)]
@@ -234,31 +236,86 @@ pub struct KalshiOrderDetails {
     pub taker_fill_cost: Option<i64>,
     #[serde(default)]
     pub maker_fill_cost: Option<i64>,
+    // --- Current Kalshi fixed-point fields: counts as decimal strings ("4.00")
+    //     and costs as dollar strings ("2.360000"). The order endpoint moved to
+    //     these and dropped the integer fields; reading only the old names made
+    //     filled_count() return 0 on executed orders → skipped hedge → NAKED
+    //     positions (2026-06-13 incident). ---
+    #[serde(default)]
+    pub fill_count_fp: Option<String>,
+    #[serde(default)]
+    pub initial_count_fp: Option<String>,
+    #[serde(default)]
+    pub remaining_count_fp: Option<String>,
+    #[serde(default)]
+    pub taker_fill_cost_dollars: Option<String>,
+    #[serde(default)]
+    pub maker_fill_cost_dollars: Option<String>,
+}
+
+fn parse_fp_count(s: &Option<String>) -> Option<i64> {
+    s.as_ref()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|f| f.round() as i64)
+}
+
+fn parse_dollars_to_cents(s: &Option<String>) -> Option<i64> {
+    s.as_ref()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|d| (d * 100.0).round() as i64)
 }
 
 impl KalshiOrderDetails {
-    /// Total filled contracts (contracts filled, not cost).
+    /// Total filled contracts (contracts filled, not cost). Prefers the current
+    /// fixed-point fields; falls back to legacy integer fields.
     pub fn filled_count(&self) -> i64 {
+        // Current fixed-point field (e.g. "4.00").
+        if let Some(fc) = parse_fp_count(&self.fill_count_fp) {
+            return fc.max(0);
+        }
+        // initial - remaining (fixed-point).
+        if let (Some(init), Some(rem)) =
+            (parse_fp_count(&self.initial_count_fp), parse_fp_count(&self.remaining_count_fp))
+        {
+            return (init - rem).max(0);
+        }
+        // Legacy integer fields.
         if let Some(fc) = self.fill_count {
             return fc.max(0);
         }
-
         let explicit = self.taker_fill_count.unwrap_or(0) + self.maker_fill_count.unwrap_or(0);
         if explicit > 0 {
             return explicit.max(0);
         }
-
         if let (Some(placed), Some(remaining)) = (self.place_count, self.remaining_count) {
             return (placed - remaining).max(0);
         }
-
+        // Executed but no count fields parsed: fall back to fixed-point initial.
         if self.status == "executed" {
+            if let Some(init) = parse_fp_count(&self.initial_count_fp) {
+                return init.max(0);
+            }
             if let Some(init) = self.initial_count {
                 return init.max(0);
             }
         }
-
         0
+    }
+
+    /// Remaining (unfilled) contracts, fixed-point preferred.
+    pub fn remaining_count_val(&self) -> Option<i64> {
+        parse_fp_count(&self.remaining_count_fp).or(self.remaining_count)
+    }
+
+    /// Total fill cost in cents (taker + maker). Prefers the current dollar-string
+    /// fields; falls back to legacy integer cents.
+    pub fn total_fill_cost_cents(&self) -> i64 {
+        let dollars = parse_dollars_to_cents(&self.taker_fill_cost_dollars).unwrap_or(0)
+            + parse_dollars_to_cents(&self.maker_fill_cost_dollars).unwrap_or(0);
+        if dollars > 0 {
+            return dollars;
+        }
+        self.taker_fill_cost.unwrap_or(0) + self.maker_fill_cost.unwrap_or(0)
     }
 }
 
@@ -551,7 +608,7 @@ impl KalshiApiClient {
                 "[KALSHI] BUY_IOC result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         } else {
@@ -559,7 +616,7 @@ impl KalshiApiClient {
                 "[KALSHI] BUY_IOC result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         }
@@ -604,7 +661,7 @@ impl KalshiApiClient {
                 "[KALSHI] SELL_IOC result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         } else {
@@ -612,7 +669,7 @@ impl KalshiApiClient {
                 "[KALSHI] SELL_IOC result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         }
@@ -655,7 +712,7 @@ impl KalshiApiClient {
                 "[KALSHI] SELL_MKT result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         } else {
@@ -663,7 +720,7 @@ impl KalshiApiClient {
                 "[KALSHI] SELL_MKT result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         }
@@ -706,7 +763,7 @@ impl KalshiApiClient {
                 "[KALSHI] BUY_MKT result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         } else {
@@ -714,7 +771,7 @@ impl KalshiApiClient {
                 "[KALSHI] BUY_MKT result: status={} filled={} remaining={:?} order_id={}",
                 resp.order.status,
                 resp.order.filled_count(),
-                resp.order.remaining_count,
+                resp.order.remaining_count_val(),
                 resp.order.order_id
             );
         }
@@ -1369,6 +1426,67 @@ async fn send_kalshi_arb_request(
     };
 
     let _ = exec_tx.try_send(req);
+}
+
+#[cfg(test)]
+mod fill_parse_tests {
+    use super::*;
+
+    fn order_json(json: &str) -> KalshiOrderDetails {
+        serde_json::from_str::<KalshiOrderResponse>(json).unwrap().order
+    }
+
+    /// Regression for the 2026-06-13 naked-position incident: Kalshi moved its
+    /// order response to fixed-point string fields (`*_fp`, `*_dollars`). The
+    /// struct read only the legacy integer names, so `filled_count()` returned 0
+    /// on executed orders → bot skipped the hedge → naked positions.
+    #[test]
+    fn parses_fixed_point_fill_fields() {
+        // The exact shape of the real order from the incident (4-contract fill).
+        let o = order_json(
+            r#"{"order":{"order_id":"x","status":"executed",
+                "fill_count_fp":"4.00","initial_count_fp":"4.00","remaining_count_fp":"0.00",
+                "taker_fill_cost_dollars":"2.360000","maker_fill_cost_dollars":"0.000000"}}"#,
+        );
+        assert_eq!(o.filled_count(), 4, "fixed-point fill must parse, not return 0");
+        assert_eq!(o.remaining_count_val(), Some(0));
+        assert_eq!(o.total_fill_cost_cents(), 236);
+    }
+
+    /// User-reported partial fill: 2.89 of 3 filled. Must register as filled
+    /// (≈3, round-nearest so the hedge fully covers the position), never 0.
+    #[test]
+    fn parses_fractional_partial_fill() {
+        let o = order_json(
+            r#"{"order":{"order_id":"x","status":"executed",
+                "fill_count_fp":"2.89","initial_count_fp":"3.00","remaining_count_fp":"0.00",
+                "taker_fill_cost_dollars":"1.700000"}}"#,
+        );
+        assert_eq!(o.filled_count(), 3);
+        assert!(o.filled_count() > 0, "partial fill must never read as zero");
+        assert_eq!(o.total_fill_cost_cents(), 170);
+    }
+
+    /// Legacy integer fields still work (backward compat / WS-sourced).
+    #[test]
+    fn legacy_integer_fields_still_parse() {
+        let o = order_json(
+            r#"{"order":{"order_id":"x","status":"executed",
+                "fill_count":5,"taker_fill_cost":300,"maker_fill_cost":0}}"#,
+        );
+        assert_eq!(o.filled_count(), 5);
+        assert_eq!(o.total_fill_cost_cents(), 300);
+    }
+
+    /// A genuinely unfilled (canceled, 0 fill) order must read as 0.
+    #[test]
+    fn canceled_zero_fill_reads_zero() {
+        let o = order_json(
+            r#"{"order":{"order_id":"x","status":"canceled",
+                "fill_count_fp":"0.00","initial_count_fp":"3.00","remaining_count_fp":"0.00"}}"#,
+        );
+        assert_eq!(o.filled_count(), 0);
+    }
 }
 
 #[cfg(test)]

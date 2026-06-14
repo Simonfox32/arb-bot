@@ -3449,12 +3449,11 @@ Type: {:?}",
                             "[EXEC][KALSHI] simul response: status={} filled={} remaining={:?} order_id={}",
                             resp.order.status,
                             resp.order.filled_count(),
-                            resp.order.remaining_count,
+                            resp.order.remaining_count_val(),
                             resp.order.order_id
                         );
                                     let filled = resp.order.filled_count();
-                                    let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                        + resp.order.maker_fill_cost.unwrap_or(0);
+                                    let cost = resp.order.total_fill_cost_cents();
                                     (filled, cost, resp.order.order_id)
                                 }
                                 Err(e) => {
@@ -3564,12 +3563,11 @@ Type: {:?}",
                         "[EXEC][KALSHI] first leg response: status={} filled={} remaining={:?} order_id={}",
                         resp.order.status,
                         resp.order.filled_count(),
-                        resp.order.remaining_count,
+                        resp.order.remaining_count_val(),
                         resp.order.order_id
                     );
                                 let filled = resp.order.filled_count();
-                                let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
+                                let cost = resp.order.total_fill_cost_cents();
                                 (filled, cost, resp.order.order_id)
                             }
                             Err(e) => {
@@ -3632,8 +3630,7 @@ Type: {:?}",
                         {
                             Ok(resp) => {
                                 let bb_filled = resp.order.filled_count();
-                                let bb_cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
+                                let bb_cost = resp.order.total_fill_cost_cents();
                                 let unfilled = kalshi_filled - bb_filled;
                                 info!(
                         "[EXEC][KALSHI-FIRST] Unwind result: filled={}/{} @{}c cost={}c",
@@ -3666,8 +3663,7 @@ Type: {:?}",
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
                                             let mkt_cost =
-                                                mkt_resp.order.taker_fill_cost.unwrap_or(0)
-                                                    + mkt_resp.order.maker_fill_cost.unwrap_or(0);
+                                                mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -3898,8 +3894,7 @@ Type: {:?}",
                         {
                             Ok(resp) => {
                                 let bb_filled = resp.order.filled_count();
-                                let bb_cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
+                                let bb_cost = resp.order.total_fill_cost_cents();
                                 let unfilled = kalshi_filled - bb_filled;
                                 info!(
                         "[EXEC][KALSHI-FIRST] ✅ Unwind sell: {}/{} {} @{}c filled, cost={}c",
@@ -3932,8 +3927,7 @@ Type: {:?}",
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
                                             let mkt_cost =
-                                                mkt_resp.order.taker_fill_cost.unwrap_or(0)
-                                                    + mkt_resp.order.maker_fill_cost.unwrap_or(0);
+                                                mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -4026,12 +4020,11 @@ Type: {:?}",
                             "[EXEC][KALSHI] market hedge response: status={} filled={} remaining={:?} order_id={}",
                             resp.order.status,
                             resp.order.filled_count(),
-                            resp.order.remaining_count,
+                            resp.order.remaining_count_val(),
                             resp.order.order_id
                         );
                                         let filled = resp.order.filled_count();
-                                        let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                            + resp.order.maker_fill_cost.unwrap_or(0);
+                                        let cost = resp.order.total_fill_cost_cents();
                                         (filled, cost, resp.order.order_id)
                                     }
                                     Err(e) => {
@@ -4108,8 +4101,7 @@ Type: {:?}",
                                 {
                                     Ok(resp) => {
                                         let filled = resp.order.filled_count();
-                                        let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                            + resp.order.maker_fill_cost.unwrap_or(0);
+                                        let cost = resp.order.total_fill_cost_cents();
                                         (filled, cost, resp.order.order_id)
                                     }
                                     Err(e) => {
@@ -4487,12 +4479,11 @@ Type: {:?}",
                     "[EXEC][KALSHI] hedge response: status={} filled={} remaining={:?} order_id={}",
                     resp.order.status,
                     resp.order.filled_count(),
-                    resp.order.remaining_count,
+                    resp.order.remaining_count_val(),
                     resp.order.order_id
                 );
                             let filled = resp.order.filled_count();
-                            let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                + resp.order.maker_fill_cost.unwrap_or(0);
+                            let cost = resp.order.total_fill_cost_cents();
                             (filled, cost, resp.order.order_id)
                         }
                         Err(e) => {
@@ -5042,12 +5033,11 @@ P&L: {}{}c",
                             "[EXEC][KALSHI] simul response: status={} filled={} remaining={:?} order_id={}",
                             resp.order.status,
                             resp.order.filled_count(),
-                            resp.order.remaining_count,
+                            resp.order.remaining_count_val(),
                             resp.order.order_id
                         );
                                     let filled = resp.order.filled_count();
-                                    let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                        + resp.order.maker_fill_cost.unwrap_or(0);
+                                    let cost = resp.order.total_fill_cost_cents();
                                     (filled, cost, resp.order.order_id)
                                 }
                                 Err(e) => {
@@ -5156,12 +5146,11 @@ P&L: {}{}c",
                         "[EXEC][KALSHI] first leg response: status={} filled={} remaining={:?} order_id={}",
                         resp.order.status,
                         resp.order.filled_count(),
-                        resp.order.remaining_count,
+                        resp.order.remaining_count_val(),
                         resp.order.order_id
                     );
                                 let filled = resp.order.filled_count();
-                                let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
+                                let cost = resp.order.total_fill_cost_cents();
                                 (filled, cost, resp.order.order_id)
                             }
                             Err(e) => {
@@ -5224,8 +5213,7 @@ P&L: {}{}c",
                         {
                             Ok(resp) => {
                                 let bb_filled = resp.order.filled_count();
-                                let bb_cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
+                                let bb_cost = resp.order.total_fill_cost_cents();
                                 let unfilled = kalshi_filled - bb_filled;
                                 info!(
                         "[EXEC][KALSHI-FIRST] Unwind result: filled={}/{} @{}c cost={}c",
@@ -5258,8 +5246,7 @@ P&L: {}{}c",
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
                                             let mkt_cost =
-                                                mkt_resp.order.taker_fill_cost.unwrap_or(0)
-                                                    + mkt_resp.order.maker_fill_cost.unwrap_or(0);
+                                                mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -5490,8 +5477,7 @@ P&L: {}{}c",
                         {
                             Ok(resp) => {
                                 let bb_filled = resp.order.filled_count();
-                                let bb_cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                    + resp.order.maker_fill_cost.unwrap_or(0);
+                                let bb_cost = resp.order.total_fill_cost_cents();
                                 let unfilled = kalshi_filled - bb_filled;
                                 info!(
                         "[EXEC][KALSHI-FIRST] ✅ Unwind sell: {}/{} {} @{}c filled, cost={}c",
@@ -5524,8 +5510,7 @@ P&L: {}{}c",
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
                                             let mkt_cost =
-                                                mkt_resp.order.taker_fill_cost.unwrap_or(0)
-                                                    + mkt_resp.order.maker_fill_cost.unwrap_or(0);
+                                                mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -5618,12 +5603,11 @@ P&L: {}{}c",
                             "[EXEC][KALSHI] market hedge response: status={} filled={} remaining={:?} order_id={}",
                             resp.order.status,
                             resp.order.filled_count(),
-                            resp.order.remaining_count,
+                            resp.order.remaining_count_val(),
                             resp.order.order_id
                         );
                                         let filled = resp.order.filled_count();
-                                        let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                            + resp.order.maker_fill_cost.unwrap_or(0);
+                                        let cost = resp.order.total_fill_cost_cents();
                                         (filled, cost, resp.order.order_id)
                                     }
                                     Err(e) => {
@@ -5700,8 +5684,7 @@ P&L: {}{}c",
                                 {
                                     Ok(resp) => {
                                         let filled = resp.order.filled_count();
-                                        let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                            + resp.order.maker_fill_cost.unwrap_or(0);
+                                        let cost = resp.order.total_fill_cost_cents();
                                         (filled, cost, resp.order.order_id)
                                     }
                                     Err(e) => {
@@ -6079,12 +6062,11 @@ P&L: {}{}c",
                     "[EXEC][KALSHI] hedge response: status={} filled={} remaining={:?} order_id={}",
                     resp.order.status,
                     resp.order.filled_count(),
-                    resp.order.remaining_count,
+                    resp.order.remaining_count_val(),
                     resp.order.order_id
                 );
                             let filled = resp.order.filled_count();
-                            let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                                + resp.order.maker_fill_cost.unwrap_or(0);
+                            let cost = resp.order.total_fill_cost_cents();
                             (filled, cost, resp.order.order_id)
                         }
                         Err(e) => {
@@ -6682,8 +6664,7 @@ P&L: {}{}c",
                 {
                     Ok(resp) => {
                         let filled = resp.order.filled_count();
-                        let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
-                            + resp.order.maker_fill_cost.unwrap_or(0);
+                        let proceeds = resp.order.total_fill_cost_cents();
                         log_close_pnl("Kalshi", filled, proceeds, false);
                         if filled < excess {
                             warn!(
@@ -6748,8 +6729,7 @@ P&L: {}{}c",
                     {
                         Ok(resp) => {
                             let filled = resp.order.filled_count();
-                            let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
-                                + resp.order.maker_fill_cost.unwrap_or(0);
+                            let proceeds = resp.order.total_fill_cost_cents();
                             log_close_pnl("Kalshi", filled, proceeds, false);
                             if filled < excess {
                                 warn!(
@@ -6787,8 +6767,7 @@ P&L: {}{}c",
                     {
                         Ok(resp) => {
                             let filled = resp.order.filled_count();
-                            let proceeds = resp.order.taker_fill_cost.unwrap_or(0)
-                                + resp.order.maker_fill_cost.unwrap_or(0);
+                            let proceeds = resp.order.total_fill_cost_cents();
                             log_close_pnl("Kalshi", filled, proceeds, false);
                             if filled < excess {
                                 warn!(
@@ -6914,8 +6893,7 @@ P&L: {}{}c",
                 Ok(resp) => {
                     let filled = resp.order.filled_count();
                     if filled > 0 {
-                        let cost = resp.order.taker_fill_cost.unwrap_or(0)
-                            + resp.order.maker_fill_cost.unwrap_or(0);
+                        let cost = resp.order.total_fill_cost_cents();
                         total_filled += filled;
                         total_cost += cost;
                         remaining = (remaining - filled).max(0);
