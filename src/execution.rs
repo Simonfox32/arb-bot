@@ -1139,6 +1139,19 @@ impl ExecutionEngine {
             confirmed.poly_exec_price_cents + poly_fee_per_contract;
         let confirmed_kalshi_cost_per_contract =
             confirmed.kalshi_exec_price_cents + confirmed.kalshi_fee_cents;
+        // Both legs' maker rest-prices, logged so the joint maker-fill analyzer has
+        // both sides regardless of which leg is the hedge (crypto rows previously
+        // logged only the Poly hedge side).
+        let maker_kalshi_side = confirmed.kalshi_sell_side;
+        let maker_kalshi_limit = confirmed.kalshi_sell_limit;
+        let maker_kalshi_exec = confirmed.kalshi_exec_price_cents;
+        let maker_poly_outcome = match req.arb_type {
+            ArbType::PolyYesKalshiNo => "yes",
+            ArbType::KalshiYesPolyNo => "no",
+            _ => "unknown",
+        };
+        let maker_poly_limit = confirmed.poly_max_price_cents;
+        let maker_poly_exec = confirmed.poly_exec_price_cents;
         let first_venue = if crate::config::is_kalshi_first_league(pair.league.as_ref())
             && matches!(
                 req.arb_type,
@@ -1331,6 +1344,12 @@ impl ExecutionEngine {
                 "hedge_venue": hedge_venue,
                 "hedge_limit_cents": hedge_limit_cents,
                 "hedge_score_at_confirm": confirm_score_cents,
+                "maker_kalshi_side": maker_kalshi_side,
+                "maker_kalshi_limit_cents": maker_kalshi_limit,
+                "maker_kalshi_exec_cents": maker_kalshi_exec,
+                "maker_poly_outcome": maker_poly_outcome,
+                "maker_poly_limit_cents": maker_poly_limit,
+                "maker_poly_exec_cents": maker_poly_exec,
                 "samples": samples_json,
             });
             let path = std::env::var("EXEC_SHADOW_FILE")
