@@ -25,6 +25,8 @@ use tracing::{debug, info, warn};
 const USER_AGENT: &str = "py_clob_client";
 const MSG_TO_SIGN: &str = "This message attests that I control the given wallet";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+const BYTES32_ZERO: &str =
+    "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 // Allow tuning eventual-consistency polling without recompiling.
 const POLY_GET_ORDER_MAX_ATTEMPTS_DEFAULT: u32 = 24;
@@ -223,20 +225,20 @@ fn clob_auth_digest(chain_id: u64, address_str: &str, timestamp: u64, nonce: u64
     Ok(typed.encode_eip712()?.into())
 }
 
-/// Order data for EIP712 signing (references to avoid clones in hot path)
+/// Order data for EIP712 signing (references to avoid clones in hot path).
+/// CLOB v2 struct: no taker/nonce/feeRateBps; adds timestamp/metadata/builder.
 struct OrderData<'a> {
     maker: &'a str,
-    taker: &'a str,
     token_id: &'a str,
     maker_amount: &'a str,
     taker_amount: &'a str,
     side: i32,
-    fee_rate_bps: &'a str,
-    nonce: &'a str,
     signer: &'a str,
-    expiration: &'a str,
     signature_type: i32,
     salt: u128,
+    timestamp: &'a str,
+    metadata: &'a str,
+    builder: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,7 +246,6 @@ pub struct OrderStruct {
     pub salt: u128,
     pub maker: String,
     pub signer: String,
-    pub taker: String,
     #[serde(rename = "tokenId")]
     pub token_id: String,
     #[serde(rename = "makerAmount")]
@@ -252,12 +253,12 @@ pub struct OrderStruct {
     #[serde(rename = "takerAmount")]
     pub taker_amount: String,
     pub expiration: String,
-    pub nonce: String,
-    #[serde(rename = "feeRateBps")]
-    pub fee_rate_bps: String,
     pub side: i32,
     #[serde(rename = "signatureType")]
     pub signature_type: i32,
+    pub timestamp: String,
+    pub metadata: String,
+    pub builder: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,39 +269,42 @@ pub struct SignedOrder {
 
 impl SignedOrder {
     pub fn post_body(&self, owner: &str, order_type: &str) -> String {
+        // CLOB v2 POST shape: drops taker/nonce/feeRateBps; adds timestamp/
+        // metadata/builder and top-level deferExec/postOnly. salt + signatureType
+        // are JSON numbers; everything else string. Matches order_to_json_v2.
         let side_str = if self.order.side == 0 { "BUY" } else { "SELL" };
-        let mut buf = String::with_capacity(512);
+        let mut buf = String::with_capacity(640);
         buf.push_str(r#"{"order":{"salt":"#);
         buf.push_str(&self.order.salt.to_string());
         buf.push_str(r#","maker":""#);
         buf.push_str(&self.order.maker);
         buf.push_str(r#"","signer":""#);
         buf.push_str(&self.order.signer);
-        buf.push_str(r#"","taker":""#);
-        buf.push_str(&self.order.taker);
         buf.push_str(r#"","tokenId":""#);
         buf.push_str(&self.order.token_id);
         buf.push_str(r#"","makerAmount":""#);
         buf.push_str(&self.order.maker_amount);
         buf.push_str(r#"","takerAmount":""#);
         buf.push_str(&self.order.taker_amount);
-        buf.push_str(r#"","expiration":""#);
-        buf.push_str(&self.order.expiration);
-        buf.push_str(r#"","nonce":""#);
-        buf.push_str(&self.order.nonce);
-        buf.push_str(r#"","feeRateBps":""#);
-        buf.push_str(&self.order.fee_rate_bps);
         buf.push_str(r#"","side":""#);
         buf.push_str(side_str);
+        buf.push_str(r#"","expiration":""#);
+        buf.push_str(&self.order.expiration);
         buf.push_str(r#"","signatureType":"#);
         buf.push_str(&self.order.signature_type.to_string());
-        buf.push_str(r#","signature":""#);
+        buf.push_str(r#","timestamp":""#);
+        buf.push_str(&self.order.timestamp);
+        buf.push_str(r#"","metadata":""#);
+        buf.push_str(&self.order.metadata);
+        buf.push_str(r#"","builder":""#);
+        buf.push_str(&self.order.builder);
+        buf.push_str(r#"","signature":""#);
         buf.push_str(&self.signature);
         buf.push_str(r#""},"owner":""#);
         buf.push_str(owner);
         buf.push_str(r#"","orderType":""#);
         buf.push_str(order_type);
-        buf.push_str(r#""}"#);
+        buf.push_str(r#"","deferExec":false,"postOnly":false}"#);
         buf
     }
 }
@@ -624,43 +628,46 @@ fn order_typed_data(chain_id: u64, exchange: &str, data: &OrderData<'_>) -> Resu
                 {"name":"salt","type":"uint256"},
                 {"name":"maker","type":"address"},
                 {"name":"signer","type":"address"},
-                {"name":"taker","type":"address"},
                 {"name":"tokenId","type":"uint256"},
                 {"name":"makerAmount","type":"uint256"},
                 {"name":"takerAmount","type":"uint256"},
-                {"name":"expiration","type":"uint256"},
-                {"name":"nonce","type":"uint256"},
-                {"name":"feeRateBps","type":"uint256"},
                 {"name":"side","type":"uint8"},
-                {"name":"signatureType","type":"uint8"}
+                {"name":"signatureType","type":"uint8"},
+                {"name":"timestamp","type":"uint256"},
+                {"name":"metadata","type":"bytes32"},
+                {"name":"builder","type":"bytes32"}
             ]
         },
         "primaryType": "Order",
-        "domain": { "name": "Polymarket CTF Exchange", "version": "1", "chainId": chain_id, "verifyingContract": exchange },
+        // CLOB v2: domain version "2", v2 exchange contract, and the reduced
+        // order struct (no taker/expiration/nonce/feeRateBps; adds timestamp/
+        // metadata/builder). For signatureType 0/1/2 this is signed with a plain
+        // EIP-712 wallet signature (only type 3 / POLY_1271 uses the Solady wrapper).
+        "domain": { "name": "Polymarket CTF Exchange", "version": "2", "chainId": chain_id, "verifyingContract": exchange },
         "message": {
             "salt": U256::from(data.salt),
             "maker": data.maker,
             "signer": data.signer,
-            "taker": data.taker,
             "tokenId": U256::from_dec_str(data.token_id)?,
             "makerAmount": U256::from_dec_str(data.maker_amount)?,
             "takerAmount": U256::from_dec_str(data.taker_amount)?,
-            "expiration": U256::from_dec_str(data.expiration)?,
-            "nonce": U256::from_dec_str(data.nonce)?,
-            "feeRateBps": U256::from_dec_str(data.fee_rate_bps)?,
             "side": data.side,
             "signatureType": data.signature_type,
+            "timestamp": U256::from_dec_str(data.timestamp)?,
+            "metadata": data.metadata,
+            "builder": data.builder,
         }
     });
     Ok(serde_json::from_value(typed_json)?)
 }
 
+// CLOB v2 exchange contracts (the 2026 migration). v2 orders are EIP-712-signed
+// against these with domain version "2"; the old v1 contracts/version produce the
+// server's "invalid order version" rejection. Source: py-clob-client-v2 config.py.
 fn get_exchange_address(chain_id: u64, neg_risk: bool) -> Result<String> {
     match (chain_id, neg_risk) {
-        (137, true) => Ok("0xC5d563A36AE78145C45a50134d48A1215220f80a".into()),
-        (137, false) => Ok("0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E".into()),
-        (80002, true) => Ok("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296".into()),
-        (80002, false) => Ok("0xdFE02Eb6733538f8Ea35D585af8DE5958AD99E40".into()),
+        (137, true) => Ok("0xe2222d279d744050d28e00520010520000310F59".into()), // neg_risk_exchange_v2
+        (137, false) => Ok("0xE111180000d2663C0091e4f400237545B87B996B".into()), // exchange_v2
         _ => Err(anyhow!("unsupported chain")),
     }
 }
@@ -1838,26 +1845,31 @@ impl SharedAsyncClient {
             fee_rate_bps
         );
 
+        let _ = fee_rate_bps; // v2 dropped feeRateBps from the order struct
         let salt = generate_seed();
         let maker_amount_str = maker_amt.to_string();
         let taker_amount_str = taker_amt.to_string();
-        let fee_rate_bps_str = fee_rate_bps.to_string();
         let signature_type = poly_signature_type();
+        // v2: order timestamp in milliseconds; metadata/builder default to zero bytes32.
+        let timestamp_str = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis())
+        .to_string();
 
         // Use references for EIP712 signing
         let data = OrderData {
             maker: &self.inner.funder,
-            taker: ZERO_ADDRESS,
             token_id,
             maker_amount: &maker_amount_str,
             taker_amount: &taker_amount_str,
             side: side_code,
-            fee_rate_bps: &fee_rate_bps_str,
-            nonce: "0",
             signer: &self.inner.wallet_address_str,
-            expiration: "0",
             signature_type,
             salt,
+            timestamp: &timestamp_str,
+            metadata: BYTES32_ZERO,
+            builder: BYTES32_ZERO,
         };
         let exchange = get_exchange_address(self.chain_id, neg_risk)?;
         let typed = order_typed_data(self.chain_id, &exchange, &data)?;
@@ -1871,15 +1883,15 @@ impl SharedAsyncClient {
                 salt,
                 maker: self.inner.funder.clone(),
                 signer: self.inner.wallet_address_str.clone(),
-                taker: ZERO_ADDRESS.to_string(),
                 token_id: token_id.to_string(),
                 maker_amount: maker_amount_str,
                 taker_amount: taker_amount_str,
                 expiration: "0".to_string(),
-                nonce: "0".to_string(),
-                fee_rate_bps: fee_rate_bps_str,
                 side: side_code,
                 signature_type,
+                timestamp: timestamp_str,
+                metadata: BYTES32_ZERO.to_string(),
+                builder: BYTES32_ZERO.to_string(),
             },
             signature: format!("0x{}", sig),
         })
@@ -1895,6 +1907,51 @@ pub struct PolyFillAsync {
     /// True when fill_cost is reconciled from trades (not the order limit price).
     pub fill_cost_is_actual: bool,
     pub associate_trades: Vec<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod v2_signing_tests {
+    use super::*;
+
+    /// Locks the CLOB v2 EIP-712 order signing to the reference produced by
+    /// eth_account (the library py-clob-client-v2 uses). Same fixed inputs +
+    /// throwaway hardhat key #0 → identical digest and signature. If the struct,
+    /// domain version, exchange address, or bytes32 encoding drifts, this fails.
+    /// Reference computed 2026-06-14; see commit message.
+    #[test]
+    fn v2_order_digest_and_signature_match_eth_account() {
+        // hardhat test key #0 — address 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+        const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let data = OrderData {
+            maker: "0x91B5470e1d5efd25c4041a1DB361D837dfe94a34",
+            token_id:
+                "71321045679252212594626385532706912750332728571942532289631379312455583992563",
+            maker_amount: "1000000",
+            taker_amount: "2000000",
+            side: 0,
+            signer: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            signature_type: 1,
+            salt: 12345,
+            timestamp: "1718000000000",
+            metadata: BYTES32_ZERO,
+            builder: BYTES32_ZERO,
+        };
+        let typed =
+            order_typed_data(137, "0xE111180000d2663C0091e4f400237545B87B996B", &data).unwrap();
+        let digest = typed.encode_eip712().unwrap();
+        assert_eq!(
+            format!("0x{}", hex::encode(digest)),
+            "0x4dd900326858abcf737b886850676c3dd1b935f2ed12a8929b6b79c244ed4850",
+            "v2 EIP-712 digest must match eth_account reference"
+        );
+        let wallet = KEY.parse::<LocalWallet>().unwrap().with_chain_id(137u64);
+        let sig = wallet.sign_hash(H256::from(digest)).unwrap();
+        assert_eq!(
+            format!("0x{}", sig),
+            "0x353c1e40ead8e35280c8e38d78bc07400ecaf96aef06d894cf36520bebca043562c28c02865d7607d5235338d9a2fe03c5d22e6dce754ab7f710d079b3ea2f401b",
+            "v2 order signature must match eth_account reference"
+        );
+    }
 }
 
 #[cfg(test)]
