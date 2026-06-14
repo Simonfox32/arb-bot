@@ -113,8 +113,9 @@ Fix shipped: `assign_coin_slots` spawns a hot-swap task for every ENABLED coin (
 - Venues funded: Poly $7.40, Kalshi $61.73 (live-read confirmed).
 - Blocked by the boundary bug above + flaky SSH to the box. Retry: launch mid-window after the bug fix, watch live, ~15-20 fat-edge pings, compare actual fill rate vs shadow's ~90% prediction.
 
-## Roadmap (revised 2026-06-13 after the real-money ping)
-0. 🚨 **FIX THE KALSHI FILL PARSER** (kalshi.rs) — `status=executed` returns `filled=0`; bot takes naked positions. Strict do-not-run-live until fixed + re-verified. (CLAUDE.md blocker section has the checklist.)
+## Roadmap (revised 2026-06-14)
+0. ✅ DONE (a9c7647): **Kalshi fill parser fixed** — reads fixed-point `*_fp`/`*_dollars` fields; was returning 0 on filled orders → naked positions. 4 regression tests incl. the real 2.89-partial-fill case; 71 tests pass; deployed to EC2. Reconciled the incident: 4 executed orders that night (13 contracts, $6.41, all naked SOL/ETH NO), settled +$9.52 by luck, now flat.
+0b. ⬜ **NEXT: re-verify with a watched 1-contract ping** — confirm filled orders now hedge (no naked positions) by watching the Kalshi account during the run. Only after this passes is the taker-taker first-leg fill rate measurable for real.
 1. Re-run the 1-contract ping AFTER the parser fix, watching the Kalshi account directly, to get the TRUE first-leg fill rate (the number shadow mode never measured).
 2. Only then revisit whether the taker-taker edge is real on the actual (parser-correct) fill rate.
 --- prior roadmap (still valid, lower priority) ---
