@@ -113,6 +113,14 @@ Fix shipped: `assign_coin_slots` spawns a hot-swap task for every ENABLED coin (
 - Venues funded: Poly $7.40, Kalshi $61.73 (live-read confirmed).
 - Blocked by the boundary bug above + flaky SSH to the box. Retry: launch mid-window after the bug fix, watch live, ~15-20 fat-edge pings, compare actual fill rate vs shadow's ~90% prediction.
 
+## 🟢 MAKER-FILL MEASUREMENT (2026-06-14, shadow, scripts/analyze_maker_fills.py) — maker-leg VALIDATED
+129 crypto arbs, "if we RESTED at the arb price, how soon would a counterparty hit it?" (time from detection; upper bound, ignores queue priority):
+- **POLY hedge leg as maker: 77% fill ≤30s, 89% ≤60s, 98% anytime, median 3s.** (vs taker FOK ~0%.)
+- **KALSHI first leg as maker: 37% ≤30s, 46% ≤60s, 72% anytime, median 16s.** (vs taker IOC ~0-20%.) Per-coin varies: SOL 61%/XRP 50%/DOGE 44%/ETH 35% ≤30s; BTC worst (6% ≤30s, fills cluster at settlement).
+- **Verdict: the fills ARE there if you REST instead of chase.** Resting beats taking by a wide margin, especially on Poly. This validates the maker-leg redesign.
+- Caveats: (a) upper bound — ignores queue priority, real rates lower but the ~0%→77% gap survives a big haircut; (b) "anytime" fills include late settlement prints (useless) — that's why ≤30s is the metric that matters.
+- **Open design question before building**: which leg is the maker? Poly is the stronger maker leg (77%), but you make ONE leg and TAKE the other as hedge — need to confirm the taker hedge is fillable AT THE MOMENT the maker leg fills (joint analysis). Likely design: rest the harder leg, hedge the easier one the instant it fills.
+
 ## Roadmap (revised 2026-06-14)
 0. ✅ DONE (a9c7647): **Kalshi fill parser fixed** — reads fixed-point `*_fp`/`*_dollars` fields; was returning 0 on filled orders → naked positions. 4 regression tests incl. the real 2.89-partial-fill case; 71 tests pass; deployed to EC2. Reconciled the incident: 4 executed orders that night (13 contracts, $6.41, all naked SOL/ETH NO), settled +$9.52 by luck, now flat.
 0b. ✅ DONE (2026-06-14, watched live ping, cost 12¢): fill-parser fix VERIFIED in production — Kalshi `status=executed filled=2` read correctly, bot attempted hedge, and when the hedge failed it UNWOUND the Kalshi leg (no naked position). Balance 71.25→71.13, 0 open. The dangerous naked-position bug is confirmed fixed.
