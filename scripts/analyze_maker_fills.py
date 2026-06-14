@@ -86,7 +86,9 @@ def window_for(row: dict) -> dict | None:
         "league": league,
         "end_ms": int(end.timestamp() * 1000),
         "start_ms": int(start.timestamp() * 1000),
-        "kalshi_ticker": f"{COIN_SERIES[league]}-{label}",
+        # MARKET ticker = event ticker + "-" + end-minute (e.g. ...1645-45). The
+        # bare event ticker returns no trades.
+        "kalshi_ticker": f"{COIN_SERIES[league]}-{label}-{label[-2:]}",
         "poly_slug": f"{league}-updown-15m-{int(start.timestamp())}",
     }
 
@@ -146,49 +148,47 @@ def to_cents(v) -> int | None:
     return int(round(f * 100)) if f <= 1.0 else int(round(f))
 
 
-# ---- maker-fill test ----
-def kalshi_maker_buy_fills(trades, outcome, limit_cents, start_ms, end_ms) -> bool:
-    """Resting BUY of `outcome` at limit_cents fills if a taker sells that outcome
-    at <= limit within the window (a sell-trade printing into our bid)."""
+# ---- maker-fill test: return SECONDS from detection to first qualifying print
+#      (i.e. how soon a resting maker BUY at `limit` would have been hit), or None ----
+def kalshi_fill_secs(trades, outcome, limit_cents, detect_ms, end_ms):
+    best = None
     for t in trades:
         try:
             ts = int(datetime.fromisoformat(t["created_time"].replace("Z", "+00:00")).timestamp() * 1000)
         except Exception:
             continue
-        if ts < start_ms or ts > end_ms:
+        if ts < detect_ms or ts > end_ms:
             continue
         price = to_cents(t.get(f"{outcome}_price_dollars"))
-        if price is None:
+        if price is None or price > limit_cents:
             continue
-        # a print at <= our bid means the book traded down to/through us
-        if price <= limit_cents:
-            return True
-    return False
+        secs = (ts - detect_ms) / 1000.0
+        if best is None or secs < best:
+            best = secs
+    return best
 
 
-def poly_maker_buy_fills(trades, outcome, limit_cents, start_ms, end_ms) -> bool:
+def poly_fill_secs(trades, outcome, limit_cents, detect_ms, end_ms):
+    best = None
     for t in trades:
         ts = t.get("timestamp")
         try:
-            ts = int(float(ts)) * 1000 if ts and float(ts) < 1e12 else int(float(ts))
+            ts = int(float(ts) * 1000) if float(ts) < 1e12 else int(float(ts))
         except (TypeError, ValueError):
             continue
-        if ts < start_ms or ts > end_ms:
+        if ts < detect_ms or ts > end_ms:
             continue
         price = to_cents(t.get("price"))
         if price is None:
             continue
         o = str(t.get("outcome") or "").lower()
-        # complementary: a YES print at p == a NO print at 100-p
-        if o == outcome:
-            eff = price
-        elif o in ("up", "down", "yes", "no"):
-            eff = 100 - price
-        else:
-            eff = price
-        if eff <= limit_cents:
-            return True
-    return False
+        eff = price if o == outcome else (100 - price if o in ("up", "down", "yes", "no") else price)
+        if eff > limit_cents:
+            continue
+        secs = (ts - detect_ms) / 1000.0
+        if best is None or secs < best:
+            best = secs
+    return best
 
 
 def main() -> int:
@@ -234,60 +234,80 @@ def main() -> int:
     ktrade_cache: dict[str, list] = {}
     ptrade_cache: dict[str, list] = {}
 
-    per_league = defaultdict(lambda: {"n": 0, "poly_maker": 0, "kalshi_maker": 0})
-    for a in arbs:
-        w = a["_w"]
-        lg = w["league"]
-        per_league[lg]["n"] += 1
+    # per leg: count fills within 30s / 60s / anytime-in-window of detection
+    def newstat():
+        return {"n": 0, "le30": 0, "le60": 0, "anytime": 0, "secs": []}
+    poly = defaultdict(newstat)
+    kal = defaultdict(newstat)
 
-        # Poly hedge leg as maker
+    for a in arbs:
+        w = a["_w"]; lg = w["league"]; detect = int(a.get("detected_at_ms") or w["start_ms"])
+
+        # Poly hedge leg as maker (rest BUY at hedge limit on hedge outcome)
         outcome = a["_poly_outcome"] or "no"
         limit = a["_hedge_limit"]
+        poly[lg]["n"] += 1
         if limit:
             cid = cond_cache.setdefault(w["poly_slug"], poly_condition(w["poly_slug"]))
             if cid:
                 pt = ptrade_cache.setdefault(cid, poly_trades(cid))
-                if poly_maker_buy_fills(pt, outcome, int(limit), w["start_ms"], w["end_ms"]):
-                    per_league[lg]["poly_maker"] += 1
+                s = poly_fill_secs(pt, outcome, int(limit), detect, w["end_ms"])
+                if s is not None:
+                    poly[lg]["anytime"] += 1
+                    poly[lg]["secs"].append(s)
+                    if s <= 30:
+                        poly[lg]["le30"] += 1
+                    if s <= 60:
+                        poly[lg]["le60"] += 1
 
-        # Kalshi first leg as maker (rest at hedge_score_at_confirm-implied price;
-        # use the Kalshi side from arb_type, limit ~ the confirmed Kalshi bid)
-        kt = ktrade_cache.setdefault(w["kalshi_ticker"], kalshi_trades(w["kalshi_ticker"]))
-        # arb_type KalshiYesPolyNo -> Kalshi side YES; PolyYesKalshiNo -> Kalshi NO
+        # Kalshi first leg as maker (rest BUY at the confirmed Kalshi bid)
         kside = "yes" if a.get("arb_type") == "KalshiYesPolyNo" else "no"
-        # the Kalshi maker limit ~ 100 - hedge_limit - est_profit is approximate;
-        # use a permissive proxy: did ANY trade print on the kalshi side in-window
-        # (i.e., was there counterparty flow to rest against at all)
-        if kt:
-            in_win = any(
-                w["start_ms"] <= int(datetime.fromisoformat(t["created_time"].replace("Z", "+00:00")).timestamp() * 1000) <= w["end_ms"]
-                for t in kt if t.get("created_time")
-            )
-            if in_win:
-                per_league[lg]["kalshi_maker"] += 1
+        klimit = a.get("hedge_score_at_confirm")
+        klimit = abs(int(klimit)) if klimit is not None else None
+        kal[lg]["n"] += 1
+        if klimit:
+            kt = ktrade_cache.setdefault(w["kalshi_ticker"], kalshi_trades(w["kalshi_ticker"]))
+            s = kalshi_fill_secs(kt, kside, klimit, detect, w["end_ms"])
+            if s is not None:
+                kal[lg]["anytime"] += 1
+                kal[lg]["secs"].append(s)
+                if s <= 30:
+                    kal[lg]["le30"] += 1
+                if s <= 60:
+                    kal[lg]["le60"] += 1
 
-    def cell(num, den):
-        pct = (100 * num // den) if den else 0
-        return f"{num}/{den} ({pct}%)"
+    def med(xs):
+        return f"{sorted(xs)[len(xs)//2]:.0f}s" if xs else "-"
 
+    def row(label, s):
+        n = max(s["n"], 1)
+        p30 = f"{100 * s['le30'] // n}%"
+        p60 = f"{100 * s['le60'] // n}%"
+        pany = f"{100 * s['anytime'] // n}%"
+        print(f"{label:<6} {s['n']:>5} {p30:>8} {p60:>8} {pany:>9} {med(s['secs']):>8}")
+
+    def report(title, stat):
+        print(f"\n=== {title} maker-leg fill (rest at arb price; time from detection) ===")
+        print(f"{'coin':<6} {'arbs':>5} {'<=30s':>8} {'<=60s':>8} {'anytime':>9} {'median':>8}")
+        print("-" * 48)
+        T = newstat()
+        for lg in sorted(stat):
+            s = stat[lg]
+            for k in ("n", "le30", "le60", "anytime"):
+                T[k] += s[k]
+            T["secs"] += s["secs"]
+            row(lg, s)
+        print("-" * 48)
+        row("TOTAL", T)
+
+    report("POLY hedge", poly)
+    report("KALSHI first", kal)
     print()
-    print(f"{'league':<7} {'arbs':>5} {'poly_maker_fill':>16} {'kalshi_flow':>12}")
-    print("-" * 46)
-    tot = {"n": 0, "poly_maker": 0, "kalshi_maker": 0}
-    for lg in sorted(per_league):
-        s = per_league[lg]
-        tot["n"] += s["n"]
-        tot["poly_maker"] += s["poly_maker"]
-        tot["kalshi_maker"] += s["kalshi_maker"]
-        kflow = f"{s['kalshi_maker']}/{s['n']}"
-        print(f"{lg:<7} {s['n']:>5} {cell(s['poly_maker'], s['n']):>16} {kflow:>12}")
-    print("-" * 46)
-    tflow = f"{tot['kalshi_maker']}/{tot['n']}"
-    print(f"{'TOTAL':<7} {tot['n']:>5} {cell(tot['poly_maker'], tot['n']):>16} {tflow:>12}")
-    print()
-    print("NOTE: poly_maker_fill = a trade printed through our resting price (UPPER")
-    print("bound; ignores queue priority). kalshi_flow = any Kalshi trade printed")
-    print("in-window (was there counterparty flow to rest against at all).")
+    print("KEY: <=30s/<=60s = a counterparty traded through our resting price within")
+    print("that many seconds of detection (a PROMPT, useful maker fill). 'anytime' =")
+    print("ever filled before window close (incl. late settlement prints = useless).")
+    print("Upper bound: ignores queue priority. If <=30s is low but anytime is high,")
+    print("fills cluster at settlement and the maker leg does NOT capture the edge.")
     return 0
 
 
