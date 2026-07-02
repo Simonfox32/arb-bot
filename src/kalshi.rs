@@ -150,6 +150,66 @@ impl<'a> KalshiOrderRequest<'a> {
         }
     }
 
+    /// Create a resting (GTC) buy order for maker-leg execution. `expiration_ts`
+    /// is REQUIRED by design: the server-side expiry guarantees no resting order
+    /// outlives a bot crash, dropped connection, or missed cancel.
+    pub fn rest_buy(
+        ticker: Cow<'a, str>,
+        side: &'static str,
+        price_cents: i64,
+        count: i64,
+        expiration_ts: i64,
+        client_order_id: Cow<'a, str>,
+    ) -> Self {
+        let (yes_price, no_price) = if side == "yes" {
+            (Some(price_cents), None)
+        } else {
+            (None, Some(price_cents))
+        };
+
+        Self {
+            ticker,
+            action: "buy",
+            side,
+            order_type: "limit",
+            count,
+            yes_price,
+            no_price,
+            client_order_id,
+            expiration_ts: Some(expiration_ts),
+            time_in_force: None,
+        }
+    }
+
+    /// Create a resting (GTC) sell order with a server-side expiry.
+    pub fn rest_sell(
+        ticker: Cow<'a, str>,
+        side: &'static str,
+        price_cents: i64,
+        count: i64,
+        expiration_ts: i64,
+        client_order_id: Cow<'a, str>,
+    ) -> Self {
+        let (yes_price, no_price) = if side == "yes" {
+            (Some(price_cents), None)
+        } else {
+            (None, Some(price_cents))
+        };
+
+        Self {
+            ticker,
+            action: "sell",
+            side,
+            order_type: "limit",
+            count,
+            yes_price,
+            no_price,
+            client_order_id,
+            expiration_ts: Some(expiration_ts),
+            time_in_force: None,
+        }
+    }
+
     /// Create a market sell order (IOC at worst price since Kalshi requires a price field)
     pub fn market_sell(
         ticker: Cow<'a, str>,
@@ -218,6 +278,10 @@ pub struct KalshiOrderResponse {
 pub struct KalshiOrderDetails {
     pub order_id: String,
     pub status: String, // "resting", "canceled", "executed", "pending"
+    /// Present in list-orders responses; used by startup reconciliation to log
+    /// which market a stray resting order belongs to.
+    #[serde(default)]
+    pub ticker: Option<String>,
     // --- Legacy integer fields (pre-2026 fixed-point migration). Kept as a
     //     fallback; current Kalshi REST responses leave these null. ---
     #[serde(default)]
@@ -560,6 +624,44 @@ impl KalshiApiClient {
         Ok(data)
     }
 
+    /// Generic authenticated DELETE request (no retry: cancels race with fills,
+    /// so the caller must reconcile via get_order on ANY failure, not re-send).
+    async fn delete<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{}{}", KALSHI_API_BASE, path);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let full_path = format!("/trade-api/v2{}", path);
+        let signature = self
+            .config
+            .sign(&format!("{}DELETE{}", timestamp_ms, full_path))?;
+
+        let resp = self
+            .http
+            .delete(&url)
+            .header("KALSHI-ACCESS-KEY", &self.config.api_key_id)
+            .header("KALSHI-ACCESS-SIGNATURE", &signature)
+            .header("KALSHI-ACCESS-TIMESTAMP", timestamp_ms.to_string())
+            .timeout(ORDER_TIMEOUT)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        debug!("[KALSHI][REST] DELETE <- status={}", status);
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("Kalshi API error {}: {}", status, body);
+        }
+
+        let body_txt = resp.text().await?;
+        if order_debug_enabled() {
+            debug!("[KALSHI][REST] body={}", body_txt);
+        }
+        serde_json::from_str(&body_txt)
+            .map_err(|e| anyhow::anyhow!("Kalshi JSON parse error: {} | body={}", e, body_txt))
+    }
+
     /// Create an order on Kalshi
     pub async fn create_order(
         &self,
@@ -567,6 +669,74 @@ impl KalshiApiClient {
     ) -> Result<KalshiOrderResponse> {
         let path = "/portfolio/orders";
         self.post(path, order).await
+    }
+
+    /// Place a resting (GTC) limit BUY with a server-side TTL.
+    /// Returns the order response — status should be "resting" (or "executed"
+    /// if it crossed immediately, which the maker engine treats as a fill).
+    pub async fn place_rest_buy(
+        &self,
+        ticker: &str,
+        side: &str,
+        price_cents: i64,
+        count: i64,
+        ttl_secs: i64,
+    ) -> Result<KalshiOrderResponse> {
+        debug_assert!(price_cents >= 1 && price_cents <= 99, "price must be 1-99");
+        debug_assert!(count >= 1 && ttl_secs >= 1);
+
+        let side_static: &'static str = if side == "yes" { "yes" } else { "no" };
+        let expiration_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + ttl_secs;
+        let order_id = Self::next_order_id();
+        let order = KalshiOrderRequest::rest_buy(
+            Cow::Borrowed(ticker),
+            side_static,
+            price_cents,
+            count,
+            expiration_ts,
+            Cow::Borrowed(&order_id),
+        );
+        info!(
+            "[KALSHI] REST buy {} {} @{}¢ x{} ttl={}s",
+            side, ticker, price_cents, count, ttl_secs
+        );
+        let resp = self.create_order(&order).await?;
+        info!(
+            "[KALSHI] REST result: status={} filled={} order_id={}",
+            resp.order.status,
+            resp.order.filled_count(),
+            resp.order.order_id
+        );
+        Ok(resp)
+    }
+
+    /// Cancel a resting order. The response carries the order's final state
+    /// including any fills that landed before the cancel — parse it with the
+    /// same fixed-point logic as placement (cancel NEVER implies zero fill).
+    pub async fn cancel_order(&self, order_id: &str) -> Result<KalshiOrderResponse> {
+        let path = format!("/portfolio/orders/{}", order_id);
+        self.delete(&path).await
+    }
+
+    /// Fetch a single order's current state (fill reconciliation / cancel races).
+    pub async fn get_order(&self, order_id: &str) -> Result<KalshiOrderResponse> {
+        let path = format!("/portfolio/orders/{}", order_id);
+        self.get(&path).await
+    }
+
+    /// List currently resting orders (startup reconciliation: cancel strays).
+    pub async fn get_resting_orders(&self) -> Result<Vec<KalshiOrderDetails>> {
+        #[derive(Deserialize)]
+        struct OrdersResponse {
+            #[serde(default)]
+            orders: Vec<KalshiOrderDetails>,
+        }
+        let resp: OrdersResponse = self.get("/portfolio/orders?status=resting").await?;
+        Ok(resp.orders)
     }
 
     /// Create an IOC buy order (convenience method)
@@ -858,6 +1028,198 @@ pub struct KalshiWsMsgBody {
     pub price_dollars: Option<String>,
     pub delta_fp: Option<String>,
     pub side: Option<String>,
+    // Fill-channel fields (msg_type == "fill"). Both integer and fixed-point
+    // shapes accepted — Kalshi migrated REST orders and orderbooks to
+    // fixed-point strings, so assume fills can arrive either way.
+    pub order_id: Option<String>,
+    pub action: Option<String>,
+    pub count: Option<i64>,
+    pub count_fp: Option<String>,
+    pub yes_price: Option<i64>,
+    pub no_price: Option<i64>,
+    pub yes_price_dollars: Option<String>,
+    pub no_price_dollars: Option<String>,
+    pub is_taker: Option<bool>,
+}
+
+impl KalshiWsMsgBody {
+    /// YES price in cents from a trade/fill message (integer or dollar-string).
+    pub fn yes_cents(&self) -> Option<i64> {
+        if let Some(p) = self.yes_price {
+            return Some(p);
+        }
+        self.yes_price_dollars
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|d| (d * 100.0).round() as i64)
+    }
+
+    /// Filled contracts from a fill message (integer or fixed-point).
+    pub fn fill_contracts(&self) -> i64 {
+        if let Some(c) = self.count {
+            return c.max(0);
+        }
+        self.count_fp
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|f| f.round() as i64)
+            .unwrap_or(0)
+            .max(0)
+    }
+
+    /// Fill price in cents for the order's side (integer or dollar-string).
+    pub fn fill_price_cents(&self) -> i64 {
+        let (int_px, dollar_px) = if self.side.as_deref() == Some("no") {
+            (self.no_price, &self.no_price_dollars)
+        } else {
+            (self.yes_price, &self.yes_price_dollars)
+        };
+        if let Some(p) = int_px {
+            return p;
+        }
+        dollar_px
+            .as_deref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|d| (d * 100.0).round() as i64)
+            .unwrap_or(0)
+    }
+}
+
+// =============================================================================
+// Fill tracker (authenticated `fill` WS channel)
+// =============================================================================
+
+/// Cumulative fill state for one order, built from WS fill events.
+#[derive(Debug, Clone, Default)]
+pub struct KalshiOrderFillState {
+    pub filled: i64,
+    pub cost_cents: i64,
+    pub last_fill_ms: u64,
+}
+
+/// Tracks our account's fills pushed over the `fill` WS channel, keyed by
+/// order_id. Mirrors `PolyUserFillTracker`. The maker engine awaits fill
+/// events here instead of polling REST; REST `get_order` remains the
+/// slower fallback/reconciliation path, never the only path.
+pub struct KalshiFillTracker {
+    fills: tokio::sync::RwLock<std::collections::HashMap<String, KalshiOrderFillState>>,
+    notify: tokio::sync::Notify,
+    fill_events: std::sync::atomic::AtomicU64,
+}
+
+impl KalshiFillTracker {
+    pub fn new() -> Self {
+        Self {
+            fills: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            notify: tokio::sync::Notify::new(),
+            fill_events: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Total fill events seen this connection (health/diagnostics).
+    pub fn fill_event_count(&self) -> u64 {
+        self.fill_events.load(Ordering::Relaxed)
+    }
+
+    pub async fn record_fill(&self, order_id: &str, contracts: i64, price_cents: i64) {
+        if contracts <= 0 {
+            return;
+        }
+        {
+            let mut map = self.fills.write().await;
+            let entry = map.entry(order_id.to_string()).or_default();
+            entry.filled += contracts;
+            entry.cost_cents += contracts * price_cents;
+            entry.last_fill_ms = crate::types::unix_time_ms();
+        }
+        self.fill_events.fetch_add(1, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn snapshot(&self, order_id: &str) -> Option<KalshiOrderFillState> {
+        self.fills.read().await.get(order_id).cloned()
+    }
+
+    /// Drop an order's state once its lifecycle is terminal (bound memory).
+    pub async fn forget(&self, order_id: &str) {
+        self.fills.write().await.remove(order_id);
+    }
+
+    /// Wait until `order_id` has strictly more than `prev_filled` contracts
+    /// filled, or `timeout` elapses. Returns the new state on progress.
+    pub async fn wait_for_fill(
+        &self,
+        order_id: &str,
+        prev_filled: i64,
+        timeout: Duration,
+    ) -> Option<KalshiOrderFillState> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Arm the waiter BEFORE checking state so a fill landing between
+            // the check and the await cannot be missed.
+            let notified = self.notify.notified();
+            if let Some(state) = self.snapshot(order_id).await {
+                if state.filled > prev_filled {
+                    return Some(state);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(remaining) => return None,
+            }
+        }
+    }
+}
+
+impl Default for KalshiFillTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// =============================================================================
+// Public trade feed (ghost-fill source for maker shadow mode)
+// =============================================================================
+
+/// One public trade print, broadcast to maker ghost lifecycles. Matching is by
+/// ticker hash so a lifecycle can keep listening after its market's slot rolls.
+#[derive(Debug, Clone, Copy)]
+pub struct KalshiTradePrint {
+    pub ticker_hash: u64,
+    pub yes_cents: i64,
+    pub count: i64,
+    pub ts_ms: u64,
+}
+
+pub struct KalshiTradeFeed {
+    tx: tokio::sync::broadcast::Sender<KalshiTradePrint>,
+}
+
+impl KalshiTradeFeed {
+    pub fn new() -> Self {
+        // Lagging ghost receivers may drop old prints (broadcast semantics);
+        // acceptable — a missed ghost fill is a conservative error.
+        let (tx, _) = tokio::sync::broadcast::channel(1024);
+        Self { tx }
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<KalshiTradePrint> {
+        self.tx.subscribe()
+    }
+
+    pub fn publish(&self, print: KalshiTradePrint) {
+        let _ = self.tx.send(print); // no receivers is fine
+    }
+}
+
+impl Default for KalshiTradeFeed {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Serialize)]
@@ -884,6 +1246,8 @@ pub async fn run_ws(
     exec_tx: mpsc::Sender<FastExecutionRequest>,
     threshold_cents: PriceCents,
     reload: Option<WsReload>,
+    fill_tracker: Option<Arc<KalshiFillTracker>>,
+    trade_feed: Option<Arc<KalshiTradeFeed>>,
 ) -> Result<()> {
     let tickers: Vec<String> = state
         .markets
@@ -927,12 +1291,17 @@ pub async fn run_ws(
 
     let (mut write, mut read) = ws_stream.split();
 
-    // Subscribe to all tickers
+    // Subscribe to all tickers. The public `trade` channel rides the same
+    // market-scoped subscription when the maker ghost feed wants prints.
+    let mut channels = vec!["orderbook_delta"];
+    if trade_feed.is_some() {
+        channels.push("trade");
+    }
     let subscribe_msg = SubscribeCmd {
         id: 1,
         cmd: "subscribe",
         params: SubscribeParams {
-            channels: vec!["orderbook_delta"],
+            channels,
             market_tickers: tickers.clone(),
         },
     };
@@ -941,6 +1310,22 @@ pub async fn run_ws(
         .send(Message::Text(serde_json::to_string(&subscribe_msg)?))
         .await?;
     info!("[KALSHI] Subscribed to {} markets", tickers.len());
+
+    // The `fill` channel is account-level: subscribe separately, no tickers.
+    if fill_tracker.is_some() {
+        let fill_subscribe = SubscribeCmd {
+            id: 2,
+            cmd: "subscribe",
+            params: SubscribeParams {
+                channels: vec!["fill"],
+                market_tickers: Vec::new(),
+            },
+        };
+        write
+            .send(Message::Text(serde_json::to_string(&fill_subscribe)?))
+            .await?;
+        info!("[KALSHI] Subscribed to account fill channel");
+    }
     debug!(
         "[KALSHI] Market tickers: {:?}",
         &tickers[..tickers.len().min(5)]
@@ -969,6 +1354,48 @@ pub async fn run_ws(
                         last_message = Instant::now();
                         match serde_json::from_str::<KalshiWsMessage>(&text) {
                             Ok(kalshi_msg) => {
+                                // Fills are handled BEFORE market resolution: a fill
+                                // for a market no longer in state (window rolled)
+                                // must still be recorded, or the maker engine goes
+                                // blind on exactly the fills it most needs to hedge.
+                                if kalshi_msg.msg_type == "fill" {
+                                    if let (Some(tracker), Some(body)) =
+                                        (fill_tracker.as_ref(), kalshi_msg.msg.as_ref())
+                                    {
+                                        if let Some(order_id) = body.order_id.as_deref() {
+                                            let contracts = body.fill_contracts();
+                                            let price = body.fill_price_cents();
+                                            info!(
+                                                "[KALSHI][FILL] order={} {}x @{}¢ ticker={:?} taker={:?}",
+                                                order_id, contracts, price,
+                                                body.market_ticker, body.is_taker
+                                            );
+                                            tracker.record_fill(order_id, contracts, price).await;
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                // Public trade prints → ghost-fill feed. Also handled
+                                // before market resolution (rolled windows included).
+                                if kalshi_msg.msg_type == "trade" {
+                                    if let (Some(feed), Some(body)) =
+                                        (trade_feed.as_ref(), kalshi_msg.msg.as_ref())
+                                    {
+                                        if let (Some(ticker), Some(yes_cents)) =
+                                            (body.market_ticker.as_ref(), body.yes_cents())
+                                        {
+                                            feed.publish(KalshiTradePrint {
+                                                ticker_hash: fxhash_str(ticker),
+                                                yes_cents,
+                                                count: body.fill_contracts().max(1),
+                                                ts_ms: crate::types::unix_time_ms(),
+                                            });
+                                        }
+                                    }
+                                    continue;
+                                }
+
                                 let ticker = kalshi_msg.msg.as_ref()
                                     .and_then(|m| m.market_ticker.as_ref());
 
@@ -1566,5 +1993,168 @@ mod order_request_tests {
             "unset side must be omitted entirely: {}",
             json
         );
+    }
+
+    /// Maker rest orders: GTC (no time_in_force), server-side expiry ALWAYS set,
+    /// exactly one price field. The expiration_ts is the crash-safety guarantee —
+    /// a rest without it could outlive a dead bot.
+    #[test]
+    fn rest_orders_are_gtc_with_mandatory_expiry() {
+        for side in ["yes", "no"] {
+            let side_static: &'static str = if side == "yes" { "yes" } else { "no" };
+            let buy = KalshiOrderRequest::rest_buy(
+                Cow::Borrowed("KXETH15M-X"),
+                side_static,
+                37,
+                3,
+                1_800_000_000,
+                Cow::Borrowed("id"),
+            );
+            let sell = KalshiOrderRequest::rest_sell(
+                Cow::Borrowed("KXETH15M-X"),
+                side_static,
+                63,
+                3,
+                1_800_000_000,
+                Cow::Borrowed("id"),
+            );
+            for (o, action) in [(&buy, "buy"), (&sell, "sell")] {
+                assert_eq!(o.action, action);
+                assert_eq!(o.order_type, "limit");
+                assert_eq!(o.time_in_force, None, "rest orders must NOT be IOC");
+                assert_eq!(
+                    o.expiration_ts,
+                    Some(1_800_000_000),
+                    "rest orders must carry a server-side expiry"
+                );
+                let set = o.yes_price.is_some() as u8 + o.no_price.is_some() as u8;
+                assert_eq!(set, 1, "exactly one price field, side={}", side);
+            }
+        }
+        let json = serde_json::to_string(&KalshiOrderRequest::rest_buy(
+            Cow::Borrowed("T"),
+            "no",
+            37,
+            3,
+            1_800_000_000,
+            Cow::Borrowed("id"),
+        ))
+        .unwrap();
+        assert!(json.contains("\"expiration_ts\":1800000000"), "json={}", json);
+        assert!(
+            !json.contains("time_in_force"),
+            "GTC must omit time_in_force: {}",
+            json
+        );
+    }
+
+    /// WS fill messages: integer shape (documented v2 format).
+    #[test]
+    fn ws_fill_integer_shape_parses() {
+        let msg: KalshiWsMessage = serde_json::from_str(
+            r#"{"type":"fill","msg":{"trade_id":"t1","order_id":"ord-1",
+                "market_ticker":"KXETH15M-X","is_taker":false,"side":"no",
+                "action":"buy","count":3,"yes_price":63,"no_price":37,"ts":1751000000}}"#,
+        )
+        .unwrap();
+        assert_eq!(msg.msg_type, "fill");
+        let body = msg.msg.unwrap();
+        assert_eq!(body.order_id.as_deref(), Some("ord-1"));
+        assert_eq!(body.fill_contracts(), 3);
+        assert_eq!(body.fill_price_cents(), 37, "no-side fill must use no_price");
+    }
+
+    /// WS fill messages: fixed-point shape (assume Kalshi can migrate fills the
+    /// way it migrated orders and orderbooks — parse both, never only one).
+    #[test]
+    fn ws_fill_fixed_point_shape_parses() {
+        let msg: KalshiWsMessage = serde_json::from_str(
+            r#"{"type":"fill","msg":{"order_id":"ord-2","market_ticker":"KXBTC15M-Y",
+                "side":"yes","action":"buy","count_fp":"2.00",
+                "yes_price_dollars":"0.4100","no_price_dollars":"0.5900"}}"#,
+        )
+        .unwrap();
+        let body = msg.msg.unwrap();
+        assert_eq!(body.fill_contracts(), 2);
+        assert_eq!(body.fill_price_cents(), 41, "yes-side fill must use yes_price");
+    }
+
+    /// Public trade prints (ghost-fill source): integer and dollar-string
+    /// price shapes both resolve to yes-cents.
+    #[test]
+    fn ws_trade_price_shapes_parse() {
+        let m: KalshiWsMessage = serde_json::from_str(
+            r#"{"type":"trade","msg":{"market_ticker":"KXSOL15M-Z","yes_price":42,
+                "no_price":58,"count":5,"taker_side":"yes"}}"#,
+        )
+        .unwrap();
+        let b = m.msg.unwrap();
+        assert_eq!(b.yes_cents(), Some(42));
+        assert_eq!(b.fill_contracts(), 5);
+
+        let m2: KalshiWsMessage = serde_json::from_str(
+            r#"{"type":"trade","msg":{"market_ticker":"KXSOL15M-Z",
+                "yes_price_dollars":"0.4200","count_fp":"5.00"}}"#,
+        )
+        .unwrap();
+        let b2 = m2.msg.unwrap();
+        assert_eq!(b2.yes_cents(), Some(42));
+        assert_eq!(b2.fill_contracts(), 5);
+    }
+
+    /// Tracker semantics: cumulative fills, wait wakes on progress, times out
+    /// without it, and forget() drops state.
+    #[tokio::test]
+    async fn fill_tracker_accumulates_and_notifies() {
+        use std::time::Duration;
+        let tracker = std::sync::Arc::new(KalshiFillTracker::new());
+
+        // Timeout path: no fills.
+        assert!(tracker
+            .wait_for_fill("ord-1", 0, Duration::from_millis(20))
+            .await
+            .is_none());
+
+        // Fill lands while a waiter is parked.
+        let t2 = tracker.clone();
+        let waiter = tokio::spawn(async move {
+            t2.wait_for_fill("ord-1", 0, Duration::from_secs(2)).await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tracker.record_fill("ord-1", 2, 37).await;
+        let state = waiter.await.unwrap().expect("waiter must see the fill");
+        assert_eq!(state.filled, 2);
+        assert_eq!(state.cost_cents, 74);
+
+        // Cumulative: second partial adds up.
+        tracker.record_fill("ord-1", 1, 38).await;
+        let s = tracker.snapshot("ord-1").await.unwrap();
+        assert_eq!(s.filled, 3);
+        assert_eq!(s.cost_cents, 74 + 38);
+
+        // No progress past prev_filled=3 → timeout.
+        assert!(tracker
+            .wait_for_fill("ord-1", 3, Duration::from_millis(20))
+            .await
+            .is_none());
+
+        tracker.forget("ord-1").await;
+        assert!(tracker.snapshot("ord-1").await.is_none());
+    }
+
+    /// A cancel response can carry fills that landed before the cancel (the
+    /// cancel/fill race). It must parse through the same fixed-point path as
+    /// placement responses — a cancel NEVER implies zero fill.
+    #[test]
+    fn cancel_response_partial_fill_parses_nonzero() {
+        let resp: KalshiOrderResponse = serde_json::from_str(
+            r#"{"order":{"order_id":"x","status":"canceled","ticker":"KXETH15M-Y",
+                "fill_count_fp":"2.00","initial_count_fp":"5.00","remaining_count_fp":"0.00",
+                "maker_fill_cost_dollars":"0.740000"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.order.filled_count(), 2, "cancel-race fills must be seen");
+        assert_eq!(resp.order.total_fill_cost_cents(), 74);
+        assert_eq!(resp.order.ticker.as_deref(), Some("KXETH15M-Y"));
     }
 }

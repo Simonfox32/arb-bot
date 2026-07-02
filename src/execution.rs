@@ -203,7 +203,7 @@ fn min_contracts_for_poly_notional(price_cents: i64, min_notional_cents: i64) ->
 /// line lands in one write_all. This is the only function that may write to the
 /// shadow trade/P&L files — the 2026-06-11 corrupted row came from Display-streaming
 /// a serde_json::Value in many small write() syscalls with no cross-process lock.
-fn append_shadow_jsonl(path: &str, mut row: serde_json::Value) -> std::io::Result<()> {
+pub(crate) fn append_shadow_jsonl(path: &str, mut row: serde_json::Value) -> std::io::Result<()> {
     use fs2::FileExt;
     use std::io::{Read as _, Seek, SeekFrom, Write as _};
 
@@ -787,7 +787,7 @@ struct ConfirmedOpportunity {
     kalshi_best_bid: i64,
 }
 
-async fn discord_alert(message: &str) {
+pub(crate) async fn discord_alert(message: &str) {
     let webhook = match std::env::var("DISCORD_WEBHOOK_URL") {
         Ok(v) if !v.trim().is_empty() => v,
         _ => return,
@@ -871,6 +871,10 @@ pub struct ExecutionEngine {
     // Running simulated P&L for shadow mode (written to EXEC_SHADOW_PNL_FILE).
     shadow_pnl: Arc<ShadowPnl>,
     shadow_pnl_last_counted: std::sync::Mutex<HashMap<String, Instant>>,
+
+    // Maker-leg engine (DESIGN-MAKER-V1.md): confirmed crypto opportunities in
+    // maker leagues divert here instead of the taker path.
+    maker: Option<Arc<crate::maker::MakerEngine>>,
 }
 
 impl ExecutionEngine {
@@ -882,6 +886,7 @@ impl ExecutionEngine {
         position_channel: PositionChannel,
         poly_user_fills: Option<Arc<PolyUserFillTracker>>,
         dry_run: bool,
+        maker: Option<Arc<crate::maker::MakerEngine>>,
     ) -> Self {
         let test_mode = std::env::var("TEST_ARB")
             .map(|v| v == "1" || v == "true")
@@ -927,6 +932,7 @@ impl ExecutionEngine {
             kalshi_balance_cents: AtomicI64::new(i64::MAX),
             shadow_pnl: Arc::new(ShadowPnl::default()),
             shadow_pnl_last_counted: std::sync::Mutex::new(HashMap::new()),
+            maker,
         }
     }
 
@@ -2618,6 +2624,67 @@ impl ExecutionEngine {
             actual_profit: None,
             outcome: TradeOutcome::OrderFailed,
         };
+
+        // === MAKER-LEG ROUTING (DESIGN-MAKER-V1.md) ===
+        // Confirmed opportunities in maker leagues rest on Kalshi instead of
+        // taking. All detection/sizing/confirmation above is shared with the
+        // taker path — deliberately: the measured EV assumed exactly this
+        // detection at exactly these prices.
+        if let Some(maker) = &self.maker {
+            if maker.cfg().enabled
+                && maker.cfg().league_enabled(&pair.league)
+                && matches!(
+                    req.arb_type,
+                    ArbType::PolyYesKalshiNo | ArbType::KalshiYesPolyNo
+                )
+            {
+                let rest_side: &'static str = match req.arb_type {
+                    ArbType::PolyYesKalshiNo => "no", // we buy Kalshi NO
+                    _ => "yes",                       // KalshiYesPolyNo: we buy Kalshi YES
+                };
+                let poly_token = match req.arb_type {
+                    ArbType::PolyYesKalshiNo => pair.poly_yes_token.to_string(),
+                    _ => pair.poly_no_token.to_string(),
+                };
+                // Live maker placements reserve worst-case cost against the
+                // cached balances, mirroring the taker path below.
+                if maker.live() && balance_gate_enabled {
+                    let kalshi_cost = max_contracts * confirmed.kalshi_exec_price_cents;
+                    let poly_cost = max_contracts * confirmed.poly_max_price_cents;
+                    if self.kalshi_balance_cents.load(Ordering::Relaxed) != i64::MAX {
+                        self.kalshi_balance_cents.fetch_sub(kalshi_cost, Ordering::Relaxed);
+                    }
+                    if self.poly_balance_cents.load(Ordering::Relaxed) != i64::MAX {
+                        self.poly_balance_cents.fetch_sub(poly_cost, Ordering::Relaxed);
+                    }
+                }
+                let maker_req = crate::maker::MakerRestRequest {
+                    market_id,
+                    league: pair.league.to_string(),
+                    description: pair.description.to_string(),
+                    kalshi_ticker: pair.kalshi_market_ticker.to_string(),
+                    rest_side,
+                    rest_price_cents: confirmed.kalshi_exec_price_cents,
+                    qty: max_contracts,
+                    poly_token,
+                    poly_detect_cents: confirmed.poly_exec_price_cents,
+                    poly_max_price_cents: confirmed.poly_max_price_cents,
+                    poly_fee_bps: req.poly_fee_bps,
+                    est_edge_cents: confirmed.confirmed_profit_cents as i64,
+                    arb_type: req.arb_type,
+                    detected_at_ms: req.detected_at_ms,
+                };
+                let accepted = maker.try_start(maker_req).await;
+                self.release_in_flight_delayed(market_id);
+                return Ok(ExecutionResult {
+                    market_id,
+                    success: accepted,
+                    profit_cents,
+                    latency_ns: latency_to_exec,
+                    error: Some(if accepted { "MAKER_REST" } else { "MAKER_REJECTED" }),
+                });
+            }
+        }
 
         if self.dry_run || self.shadow_mode {
             if self.shadow_mode {

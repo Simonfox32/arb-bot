@@ -25,3 +25,7 @@ shadow_*.jsonl
 *.jsonl.lock
 *.bak-*
 political_markets.json
+maker_trades.jsonl
+maker_prints_cache.jsonl
+ec2_shadow_*.jsonl
+scripts/__pycache__/

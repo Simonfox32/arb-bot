@@ -32,6 +32,7 @@ mod config;
 mod discovery;
 mod execution;
 mod kalshi;
+mod maker;
 mod polymarket;
 mod polymarket_clob;
 mod polymarket_user_ws;
@@ -671,6 +672,8 @@ async fn main() -> Result<()> {
                     kalshi_tx.clone(),
                     0,
                     None,
+                    None,
+                    None,
                 )
                 .await;
                 let connected_for = start.elapsed();
@@ -771,6 +774,11 @@ async fn main() -> Result<()> {
         .await;
     });
 
+    // Account-level Kalshi fill events (maker-leg hedging trigger). Created
+    // unconditionally: the WS fill subscription is cheap and the tracker is
+    // the ground-truth fast path for any order's fills.
+    let kalshi_fill_tracker = Some(Arc::new(kalshi::KalshiFillTracker::new()));
+
     // Initialize execution infrastructure
     let (exec_tx, exec_rx) = create_execution_channel();
     let circuit_breaker = Arc::new(CircuitBreaker::new(CircuitBreakerConfig::from_env()));
@@ -783,6 +791,44 @@ async fn main() -> Result<()> {
     let threshold_cents: PriceCents = ((ARB_THRESHOLD * 100.0).round() as u16).max(1);
     info!("   Execution threshold: {} cents", threshold_cents);
 
+    // Maker-leg engine (DESIGN-MAKER-V1.md). Constructed whenever enabled;
+    // ghost vs live is decided inside (EXEC_MAKER_SHADOW and DRY_RUN both
+    // force ghost — two switches must be thrown before real money moves).
+    let maker_cfg = maker::MakerConfig::from_env();
+    // Public trade prints feed the ghost-fill simulation; only needed when
+    // maker mode is on (subscribing costs a little WS traffic otherwise).
+    let kalshi_trade_feed = if maker_cfg.enabled {
+        Some(Arc::new(kalshi::KalshiTradeFeed::new()))
+    } else {
+        None
+    };
+    let maker_engine = if maker_cfg.enabled {
+        let engine = Arc::new(maker::MakerEngine::new(
+            maker_cfg.clone(),
+            kalshi_api.clone(),
+            poly_async.clone(),
+            state.clone(),
+            circuit_breaker.clone(),
+            kalshi_fill_tracker
+                .clone()
+                .expect("fill tracker exists when maker mode is on"),
+            kalshi_trade_feed.clone(),
+            dry_run,
+        ));
+        info!(
+            "[MAKER] engine enabled: leagues={:?} live={} ttl={}s",
+            maker_cfg.leagues,
+            engine.live(),
+            maker_cfg.ttl_secs
+        );
+        if engine.live() {
+            engine.startup_reconcile().await;
+        }
+        Some(engine)
+    } else {
+        None
+    };
+
     let engine = Arc::new(ExecutionEngine::new(
         kalshi_api.clone(),
         poly_async.clone(),
@@ -791,6 +837,7 @@ async fn main() -> Result<()> {
         position_channel,
         poly_user_fills.clone(),
         dry_run,
+        maker_engine,
     ));
 
     // Fetch balances/allowances once before execution starts. Live mode fails closed
@@ -946,6 +993,8 @@ async fn main() -> Result<()> {
                 kalshi_exec_tx.clone(),
                 kalshi_threshold,
                 reload,
+                kalshi_fill_tracker.clone(),
+                kalshi_trade_feed.clone(),
             )
             .await;
             let connected_for = start.elapsed();
