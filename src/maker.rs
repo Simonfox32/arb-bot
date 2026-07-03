@@ -161,10 +161,16 @@ pub struct RestLifecycle {
     pub poly_fee_bps: u16,
     /// Detection-time estimated profit per contract (fees included).
     pub est_edge_cents: i64,
-    /// Actual hedge cost paid, cents, accumulated (reporting).
+    /// Cost attributed to MATCHED hedge shares, cents (reporting/P&L).
     pub hedge_cost_cents: i64,
     /// Realized loss from unwinds, cents, accumulated (reporting).
     pub unwind_loss_cents: i64,
+    /// Poly delivers price improvement as EXTRA shares, not change (a BUY is
+    /// "spend $X at up to price P"). Excess beyond the matched quantity is
+    /// EV-neutral directional dust, unsellable below the $1 min notional —
+    /// tracked separately so P&L attribution stays honest.
+    pub overage_shares_milli: i64,
+    pub overage_cost_cents: i64,
 }
 
 impl RestLifecycle {
@@ -189,6 +195,8 @@ impl RestLifecycle {
             est_edge_cents,
             hedge_cost_cents: 0,
             unwind_loss_cents: 0,
+            overage_shares_milli: 0,
+            overage_cost_cents: 0,
         }
     }
 
@@ -292,6 +300,34 @@ impl RestLifecycle {
             return HedgeDecision::UnwindSmall { qty: self.pending };
         }
         HedgeDecision::Wait
+    }
+
+    /// A live Poly hedge resolved with fractional share delivery. Splits the
+    /// fill into matched contracts (up to `requested`, at proportional cost)
+    /// and overage dust (extra shares from price improvement, tracked but
+    /// excluded from P&L attribution so hedge slippage reflects reality).
+    pub fn on_hedge_result_shares(
+        &mut self,
+        requested: i64,
+        delivered_shares: f64,
+        total_cost_cents: i64,
+    ) {
+        if delivered_shares <= 1e-9 {
+            self.on_hedge_result(requested, 0, 0);
+            return;
+        }
+        // A contract is covered only by a full share.
+        let covered = (delivered_shares + 1e-6).floor() as i64;
+        let hedged = covered.min(requested);
+        let overage = (delivered_shares - hedged as f64).max(0.0);
+        let attributed = if delivered_shares > 0.0 {
+            ((total_cost_cents as f64) * (hedged as f64) / delivered_shares).round() as i64
+        } else {
+            0
+        };
+        self.overage_shares_milli += (overage * 1000.0).round() as i64;
+        self.overage_cost_cents += total_cost_cents - attributed;
+        self.on_hedge_result(requested, hedged, attributed);
     }
 
     /// A hedge order resolved: `hedged_qty` of `requested` filled at
@@ -577,6 +613,24 @@ impl MakerEngine {
         }
     }
 
+    /// Hedge limit price: hug the live ask (+1¢ cushion for book staleness)
+    /// instead of leading with the full worst-case buffer — Poly delivers
+    /// price improvement as EXTRA SHARES, so a fat limit systematically
+    /// over-buys (~limit/ask−1 in dust). Each failed attempt escalates 2¢
+    /// toward the profit-preserving ceiling; with no live quote, use the
+    /// ceiling directly.
+    fn hedge_limit_cents(&self, req: &MakerRestRequest, live_cost: i64, failures: u32) -> i64 {
+        let ceiling = req
+            .poly_max_price_cents
+            .max(req.poly_detect_cents + self.cfg.hedge_slippage_cents);
+        let base = if live_cost > 0 {
+            (live_cost + 1 + failures as i64 * 2).min(ceiling)
+        } else {
+            ceiling
+        };
+        base.clamp(1, 99)
+    }
+
     /// Live Poly cost (cents) to buy the hedge side right now, from the shared
     /// orderbook state. 0 = no quote.
     fn live_hedge_cost_cents(&self, req: &MakerRestRequest) -> i64 {
@@ -743,26 +797,30 @@ impl MakerEngine {
                 HedgeDecision::HedgeNow { qty } => {
                     if hedge_failures >= 3 {
                         // Hedge venue is not filling us: stop bleeding time, unwind.
+                        // Cancel first if the rest is still live — a Kalshi sell
+                        // must never race our own resting buy on the same book.
+                        if lc.phase == Phase::Active {
+                            if let Ok(resp) = self.kalshi.cancel_order(&order_id).await {
+                                lc.on_fill_total(resp.order.filled_count(), now_ms);
+                                lc.on_order_closed();
+                            }
+                        }
                         self.unwind(&req, &mut lc, qty, &mut unwind_failures).await;
                     } else {
-                        let limit = req
-                            .poly_max_price_cents
-                            .max(req.poly_detect_cents + self.cfg.hedge_slippage_cents)
-                            .clamp(1, 99);
+                        let limit = self.hedge_limit_cents(&req, live_cost, hedge_failures);
                         match self
                             .poly
                             .buy_fak(&req.poly_token, limit as f64 / 100.0, qty as f64)
                             .await
                         {
                             Ok(fill) => {
-                                let hedged = fill.filled_size.round() as i64;
                                 let cost = (fill.fill_cost * 100.0).round() as i64;
                                 info!(
-                                    "[MAKER] hedge {} of {} @≤{}¢ (cost {}¢) {}",
-                                    hedged, qty, limit, cost, req.description
+                                    "[MAKER] hedge delivered {:.3} shares for {} contracts @≤{}¢ (cost {}¢) {}",
+                                    fill.filled_size, qty, limit, cost, req.description
                                 );
-                                lc.on_hedge_result(qty, hedged, cost);
-                                if hedged < qty {
+                                lc.on_hedge_result_shares(qty, fill.filled_size, cost);
+                                if ((fill.filled_size + 1e-6).floor() as i64) < qty {
                                     hedge_failures += 1;
                                 }
                             }
@@ -1023,10 +1081,7 @@ impl MakerEngine {
             match lc.hedge_decision(now_ms, notional_cost, &self.cfg) {
                 HedgeDecision::Wait => {}
                 HedgeDecision::HedgeNow { qty } => {
-                    let limit = req
-                        .poly_max_price_cents
-                        .max(req.poly_detect_cents + self.cfg.hedge_slippage_cents)
-                        .clamp(1, 99);
+                    let limit = self.hedge_limit_cents(&req, live_cost, hedge_failures);
                     let market = &self.state.markets[req.market_id as usize];
                     let (yes_ask, no_ask, yes_size, no_size) = market.poly.load();
                     let (ask, size) = match req.arb_type {
@@ -1115,6 +1170,8 @@ impl MakerEngine {
             "est_edge_cents": req.est_edge_cents,
             "hedge_cost_cents": lc.hedge_cost_cents,
             "unwind_loss_cents": lc.unwind_loss_cents,
+            "overage_shares_milli": lc.overage_shares_milli,
+            "overage_cost_cents": lc.overage_cost_cents,
             "realized_pnl_cents": pnl,
             "outcome": format!("{:?}", outcome),
             "detected_at_ms": req.detected_at_ms,
@@ -1377,6 +1434,46 @@ mod tests {
         assert!(!l.is_terminal());
         l.on_hedge_result(1, 1, 55);
         assert!(l.is_terminal());
+    }
+
+    /// Poly over-delivery split: matched contracts get proportional cost,
+    /// extra shares become tracked dust that never distorts hedge slippage.
+    #[test]
+    fn hedge_share_overage_is_split_from_matched_cost() {
+        // The real test-trade numbers: asked 2, limit 50¢, ask was 41¢ →
+        // $1.00 bought 2.439 shares.
+        let mut l = lc();
+        l.on_placed_resting();
+        l.on_fill_total(2, 1_000);
+        l.on_order_closed();
+        l.on_hedge_result_shares(2, 2.439, 100);
+        assert_eq!(l.hedged, 2);
+        assert_eq!(l.hedge_cost_cents, 82, "cost of the 2 matched shares at the real 41¢ avg");
+        assert_eq!(l.overage_shares_milli, 439);
+        assert_eq!(l.overage_cost_cents, 18);
+        assert!(l.is_terminal());
+        assert_eq!(l.outcome(), Some(Outcome::FullyHedged));
+
+        // Partial delivery: 1.5 shares of 2 requested → 1 contract covered,
+        // half-share dust, 1 contract back to pending.
+        let mut p = lc();
+        p.on_placed_resting();
+        p.on_fill_total(2, 1_000);
+        p.on_order_closed();
+        p.on_hedge_result_shares(2, 1.5, 60);
+        assert_eq!(p.hedged, 1);
+        assert_eq!(p.pending, 1, "uncovered contract must return to pending");
+        assert_eq!(p.hedge_cost_cents, 40, "1 of 1.5 shares → 2/3 of 60¢");
+        assert_eq!(p.overage_shares_milli, 500);
+        assert_eq!(p.overage_cost_cents, 20);
+
+        // Zero delivery degrades to the plain failure path.
+        let mut z = lc();
+        z.on_placed_resting();
+        z.on_fill_total(2, 1_000);
+        z.on_hedge_result_shares(2, 0.0, 0);
+        assert_eq!(z.hedged, 0);
+        assert_eq!(z.pending, 2);
     }
 
     #[test]
