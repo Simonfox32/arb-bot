@@ -615,7 +615,8 @@ impl PaperAccount {
                 self.poly_cash_cents += lot.poly_locked_cents + surplus / 2;
                 self.kalshi_cash_cents += lot.kalshi_locked_cents + (surplus - surplus / 2);
                 self.settled += 1;
-                self.settled_returned_cents += lot.poly_locked_cents + lot.kalshi_locked_cents + surplus;
+                self.settled_returned_cents +=
+                    lot.poly_locked_cents + lot.kalshi_locked_cents + surplus;
             } else {
                 i += 1;
             }
@@ -689,8 +690,7 @@ impl PaperAccount {
             self.expected_net_cents += requested_pnl_cents;
             self.hedged += 1;
             self.open_lots.push(PaperLot {
-                settle_at_ms: now_ms
-                    + paper_settle_secs_for_league(league).saturating_mul(1000),
+                settle_at_ms: now_ms + paper_settle_secs_for_league(league).saturating_mul(1000),
                 poly_locked_cents: poly_needed,
                 kalshi_locked_cents: kalshi_needed,
                 payout_cents: 100 * contracts.max(0),
@@ -875,6 +875,8 @@ pub struct ExecutionEngine {
     // Maker-leg engine (DESIGN-MAKER-V1.md): confirmed crypto opportunities in
     // maker leagues divert here instead of the taker path.
     maker: Option<Arc<crate::maker::MakerEngine>>,
+
+    filled_trade_limiter: crate::crypto_safety::FilledTradeLimiter,
 }
 
 impl ExecutionEngine {
@@ -908,6 +910,18 @@ impl ExecutionEngine {
                 pnl_path
             );
         }
+        let filled_trade_limiter = crate::crypto_safety::FilledTradeLimiter::new(
+            std::env::var("EXEC_HALT_AFTER_FILLED_TRADES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0),
+        );
+        if filled_trade_limiter.limit() > 0 {
+            info!(
+                "[EXEC] halt_after_filled_trades enabled: {} completed attempts",
+                filled_trade_limiter.limit()
+            );
+        }
 
         Self {
             kalshi,
@@ -933,6 +947,131 @@ impl ExecutionEngine {
             shadow_pnl: Arc::new(ShadowPnl::default()),
             shadow_pnl_last_counted: std::sync::Mutex::new(HashMap::new()),
             maker,
+            filled_trade_limiter,
+        }
+    }
+
+    fn live_trade_halt_reached(&self) -> bool {
+        !self.dry_run && !self.shadow_mode && self.filled_trade_limiter.reached()
+    }
+
+    fn record_completed_live_attempt(&self, trade_id: &str, reason: &str) {
+        if self.dry_run || self.shadow_mode {
+            return;
+        }
+        let completed = self.filled_trade_limiter.record_attempt();
+        crate::event_log::append_event(
+            "risk_events",
+            serde_json::json!({
+                "trade_id": trade_id,
+                "event": "completed_live_attempt",
+                "reason": reason,
+                "completed_attempts": completed,
+                "halt_after": self.filled_trade_limiter.limit(),
+            }),
+        );
+    }
+
+    fn emit_reject_event(
+        &self,
+        trade_id: &str,
+        req: &FastExecutionRequest,
+        pair: &MarketPair,
+        contracts: i64,
+        reason: &str,
+        stage: &str,
+        detail: Option<serde_json::Value>,
+    ) {
+        crate::event_log::append_event(
+            "reject_events",
+            serde_json::json!({
+                "trade_id": trade_id,
+                "market_id": req.market_id,
+                "pair_id": pair.pair_id.as_ref(),
+                "coin": pair.league.as_ref(),
+                "arb_type": format!("{:?}", req.arb_type),
+                "requested_contracts": contracts,
+                "reason": reason,
+                "stage": stage,
+                "kalshi_strike": pair.kalshi_strike,
+                "poly_strike": pair.poly_strike,
+                "poly_strike_self_referential": pair.poly_strike_self_referential,
+                "detail": detail,
+            }),
+        );
+    }
+
+    fn emit_trade_event(
+        &self,
+        trade_id: &str,
+        req: &FastExecutionRequest,
+        pair: &MarketPair,
+        requested_contracts: i64,
+        yes_filled: i64,
+        no_filled: i64,
+        yes_cost: i64,
+        no_cost: i64,
+        yes_order_id: &str,
+        no_order_id: &str,
+        actual_profit: i16,
+        outcome: &str,
+    ) {
+        crate::event_log::append_event(
+            "trade_events",
+            serde_json::json!({
+                "trade_id": trade_id,
+                "market_id": req.market_id,
+                "pair_id": pair.pair_id.as_ref(),
+                "coin": pair.league.as_ref(),
+                "arb_type": format!("{:?}", req.arb_type),
+                "requested_contracts": requested_contracts,
+                "yes_filled": yes_filled,
+                "no_filled": no_filled,
+                "matched_contracts": yes_filled.min(no_filled),
+                "yes_cost_cents": yes_cost,
+                "no_cost_cents": no_cost,
+                "yes_order_id": yes_order_id,
+                "no_order_id": no_order_id,
+                "total_cost_cents": yes_cost + no_cost,
+                "realized_profit_cents": actual_profit,
+                "hedge_ratio": if yes_filled.max(no_filled) > 0 {
+                    yes_filled.min(no_filled) as f64 / yes_filled.max(no_filled) as f64
+                } else {
+                    0.0
+                },
+                "kalshi_strike": pair.kalshi_strike,
+                "poly_strike": pair.poly_strike,
+                "outcome": outcome,
+            }),
+        );
+        let (yes_venue, yes_side, no_venue, no_side) = match req.arb_type {
+            ArbType::PolyYesKalshiNo => ("polymarket", "yes", "kalshi", "no"),
+            ArbType::KalshiYesPolyNo => ("kalshi", "yes", "polymarket", "no"),
+            ArbType::PolyOnly => ("polymarket", "yes", "polymarket", "no"),
+            ArbType::KalshiOnly => ("kalshi", "yes", "kalshi", "no"),
+        };
+        for (venue, side, filled, cost, order_id) in [
+            (yes_venue, yes_side, yes_filled, yes_cost, yes_order_id),
+            (no_venue, no_side, no_filled, no_cost, no_order_id),
+        ] {
+            if filled > 0 || !order_id.is_empty() {
+                crate::event_log::append_event(
+                    "venue_orders",
+                    serde_json::json!({
+                        "trade_id": trade_id,
+                        "market_id": req.market_id,
+                        "pair_id": pair.pair_id.as_ref(),
+                        "coin": pair.league.as_ref(),
+                        "arb_type": format!("{:?}", req.arb_type),
+                        "venue": venue,
+                        "side": side,
+                        "filled_contracts": filled,
+                        "cost_cents": cost,
+                        "avg_cost_cents": if filled > 0 { cost as f64 / filled as f64 } else { 0.0 },
+                        "order_id": order_id,
+                    }),
+                );
+            }
         }
     }
 
@@ -1290,11 +1429,7 @@ impl ExecutionEngine {
                                 market.poly.load_yes_depth(),
                             )
                         } else {
-                            (
-                                no_ask as i64,
-                                no_size as i64,
-                                market.poly.load_no_depth(),
-                            )
+                            (no_ask as i64, no_size as i64, market.poly.load_no_depth())
                         };
                         let fill = depth_fill_buy(ask, size, depth, limit_cents, contracts);
                         samples.push(ShadowSample {
@@ -1322,10 +1457,8 @@ impl ExecutionEngine {
                     }
                 }
             }
-            let samples_json: Vec<serde_json::Value> = samples
-                .iter()
-                .map(|sample| sample.row.clone())
-                .collect();
+            let samples_json: Vec<serde_json::Value> =
+                samples.iter().map(|sample| sample.row.clone()).collect();
             let _write_guard = shadow_pnl.write_lock.lock().await;
             let (hedge_venue, hedge_limit_cents, confirm_score_cents) = match hedge_side {
                 ShadowHedgeSide::Kalshi {
@@ -1444,8 +1577,8 @@ impl ExecutionEngine {
                 (selected_sample.alive, selected_sample.live_score_cents)
             };
             let selected_key = format!("{}|{}", pnl_key, selected_sample.ms);
-            let modeled_failure =
-                eff_alive && shadow_modeled_failure(&selected_key, detected_at_ms, stress_failure_bps);
+            let modeled_failure = eff_alive
+                && shadow_modeled_failure(&selected_key, detected_at_ms, stress_failure_bps);
             let (outcome, pnl_cents) = simulate_shadow_outcome(
                 eff_alive,
                 modeled_failure,
@@ -1697,6 +1830,7 @@ impl ExecutionEngine {
     #[inline]
     pub async fn process(&self, req: FastExecutionRequest) -> Result<ExecutionResult> {
         let market_id = req.market_id;
+        let trade_id = crate::event_log::trade_id(market_id);
 
         // Deduplication check (512 markets via 8x u64 bitmask)
         if market_id < 512 {
@@ -1724,6 +1858,90 @@ impl ExecutionEngine {
         let pair = market
             .pair()
             .ok_or_else(|| anyhow!("No pair for market_id {}", market_id))?;
+
+        if self.live_trade_halt_reached() {
+            self.emit_reject_event(
+                &trade_id,
+                &req,
+                &pair,
+                0,
+                "halt_after_filled_trades_reached",
+                "guard",
+                Some(serde_json::json!({
+                    "completed_attempts": self.filled_trade_limiter.completed(),
+                    "halt_after": self.filled_trade_limiter.limit(),
+                })),
+            );
+            self.release_in_flight(market_id);
+            return Ok(ExecutionResult {
+                market_id,
+                success: false,
+                profit_cents: 0,
+                latency_ns: self.clock.now_ns() - req.detected_ns,
+                error: Some("Halt after filled trades reached"),
+            });
+        }
+
+        if crate::crypto_safety::is_crypto_league(&pair.league) {
+            let allow_unknown = std::env::var("EXEC_ALLOW_UNKNOWN_CRYPTO_STRIKE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let poly_strike = if pair.poly_strike_self_referential {
+                pair.kalshi_strike
+            } else {
+                pair.poly_strike
+            };
+            match crate::crypto_safety::strike_safety(
+                req.arb_type,
+                pair.kalshi_strike,
+                poly_strike,
+                allow_unknown,
+            ) {
+                crate::crypto_safety::StrikeSafety::Safe
+                | crate::crypto_safety::StrikeSafety::NotCrypto => {}
+                crate::crypto_safety::StrikeSafety::Unknown => {
+                    self.emit_reject_event(
+                        &trade_id,
+                        &req,
+                        &pair,
+                        0,
+                        "strike_unknown",
+                        "guard",
+                        None,
+                    );
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: self.clock.now_ns() - req.detected_ns,
+                        error: Some("strike_unknown"),
+                    });
+                }
+                crate::crypto_safety::StrikeSafety::BadDirection => {
+                    self.emit_reject_event(
+                        &trade_id,
+                        &req,
+                        &pair,
+                        0,
+                        "bad_strike_direction",
+                        "guard",
+                        Some(serde_json::json!({
+                            "kalshi_strike": pair.kalshi_strike,
+                            "poly_strike": poly_strike,
+                        })),
+                    );
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: self.clock.now_ns() - req.detected_ns,
+                        error: Some("bad_strike_direction"),
+                    });
+                }
+            }
+        }
 
         // Calculate profit
         let profit_cents = req.profit_cents();
@@ -1895,14 +2113,47 @@ impl ExecutionEngine {
                 let max_leg_cost_cents =
                     env_i64("EXEC_MIN_NOTIONAL_BUMP_MAX_LEG_COST_CENTS", 1_500).max(0);
                 let book_limit = (poly_size_at_best as i64).min(kalshi_size_at_best as i64);
-                let worst_leg_cost =
-                    min_needed.saturating_mul(poly_cost_per.max(kalshi_cost_per));
+                let worst_leg_cost = min_needed.saturating_mul(poly_cost_per.max(kalshi_cost_per));
                 if min_needed <= book_limit && worst_leg_cost <= max_leg_cost_cents {
                     info!(
                         "[EXEC][SIZING] {} | poly leg {}c/ct: bumped {} → {} contracts to clear Polymarket $1 min notional (worst leg cost {}c)",
                         pair.description, poly_cost_per, max_contracts, min_needed, worst_leg_cost
                     );
                     max_contracts = min_needed;
+                } else if crate::crypto_safety::is_crypto_league(&pair.league) {
+                    self.emit_reject_event(
+                        &trade_id,
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "poly_min_notional_size_exceeds_cap",
+                        "sizing",
+                        Some(serde_json::json!({
+                            "poly_price_cents": poly_cost_per,
+                            "min_contracts_needed": min_needed,
+                            "book_limit": book_limit,
+                            "worst_leg_cost_cents": worst_leg_cost,
+                            "max_leg_cost_cents": max_leg_cost_cents,
+                        })),
+                    );
+                    self.record_shadow_reject(
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "poly_min_notional_size_exceeds_cap",
+                        "sizing",
+                        profit_cents,
+                        None,
+                    )
+                    .await;
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: self.clock.now_ns() - req.detected_ns,
+                        error: Some("poly_min_notional_size_exceeds_cap"),
+                    });
                 } else {
                     debug!(
                         "[EXEC][SIZING] {} | poly leg {}c/ct needs {} contracts for $1 min notional but book_limit={} and worst leg cost {}c > cap {}c; leaving size at {}",
@@ -2032,9 +2283,20 @@ impl ExecutionEngine {
                     "auto_blacklisted",
                     "guard",
                     profit_cents,
-                None,
+                    None,
                 )
                 .await;
+                self.emit_reject_event(
+                    &trade_id,
+                    &req,
+                    &pair,
+                    max_contracts,
+                    "auto_blacklisted",
+                    "guard",
+                    Some(serde_json::json!({
+                        "remaining_secs": remaining.as_secs_f64(),
+                    })),
+                );
                 self.release_in_flight(market_id);
                 return Ok(ExecutionResult {
                     market_id,
@@ -2126,6 +2388,7 @@ impl ExecutionEngine {
             Ok(c) => c,
             Err(e) => {
                 let reason = e.reason;
+                let detail = e.detail;
                 let is_noisy = matches!(
                     reason,
                     "profit_low" | "poly_min_notional" | "kalshi_liquidity" | "poly_liquidity"
@@ -2157,9 +2420,18 @@ impl ExecutionEngine {
                     reason,
                     "confirmation",
                     profit_cents,
-                    e.detail,
+                    detail.clone(),
                 )
                 .await;
+                self.emit_reject_event(
+                    &trade_id,
+                    &req,
+                    &pair,
+                    max_contracts,
+                    reason,
+                    "confirmation",
+                    detail,
+                );
                 self.release_in_flight(market_id);
                 return Ok(ExecutionResult {
                     market_id,
@@ -2242,7 +2514,16 @@ impl ExecutionEngine {
             .unwrap_or(30);
 
         if matches!(req.arb_type, ArbType::PolyOnly) && !enable_poly_only {
-            self.record_shadow_reject(&req, &pair, max_contracts, "poly_only_disabled", "filter", profit_cents, None).await;
+            self.record_shadow_reject(
+                &req,
+                &pair,
+                max_contracts,
+                "poly_only_disabled",
+                "filter",
+                profit_cents,
+                None,
+            )
+            .await;
             self.release_in_flight(market_id);
             return Ok(ExecutionResult {
                 market_id,
@@ -2253,7 +2534,16 @@ impl ExecutionEngine {
             });
         }
         if matches!(req.arb_type, ArbType::KalshiOnly) && !enable_kalshi_only {
-            self.record_shadow_reject(&req, &pair, max_contracts, "kalshi_only_disabled", "filter", profit_cents, None).await;
+            self.record_shadow_reject(
+                &req,
+                &pair,
+                max_contracts,
+                "kalshi_only_disabled",
+                "filter",
+                profit_cents,
+                None,
+            )
+            .await;
             self.release_in_flight(market_id);
             return Ok(ExecutionResult {
                 market_id,
@@ -2264,7 +2554,16 @@ impl ExecutionEngine {
             });
         }
         if profit_cents < min_profit {
-            self.record_shadow_reject(&req, &pair, max_contracts, "profit_below_threshold", "filter", profit_cents, None).await;
+            self.record_shadow_reject(
+                &req,
+                &pair,
+                max_contracts,
+                "profit_below_threshold",
+                "filter",
+                profit_cents,
+                None,
+            )
+            .await;
             self.release_in_flight(market_id);
             return Ok(ExecutionResult {
                 market_id,
@@ -2322,7 +2621,16 @@ impl ExecutionEngine {
                             );
                         }
                     }
-                    self.record_shadow_reject(&req, &pair, max_contracts, "stale_ws", "filter", profit_cents, None).await;
+                    self.record_shadow_reject(
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "stale_ws",
+                        "filter",
+                        profit_cents,
+                        None,
+                    )
+                    .await;
                     self.release_in_flight(market_id);
                     return Ok(ExecutionResult {
                         market_id,
@@ -2352,7 +2660,16 @@ impl ExecutionEngine {
                         );
                     }
                 }
-                self.record_shadow_reject(&req, &pair, max_contracts, "poly_ratio", "filter", profit_cents, None).await;
+                self.record_shadow_reject(
+                    &req,
+                    &pair,
+                    max_contracts,
+                    "poly_ratio",
+                    "filter",
+                    profit_cents,
+                    None,
+                )
+                .await;
                 self.release_in_flight(market_id);
                 return Ok(ExecutionResult {
                     market_id,
@@ -2384,7 +2701,16 @@ impl ExecutionEngine {
                         );
                     }
                 }
-                self.record_shadow_reject(&req, &pair, max_contracts, "kalshi_ratio", "filter", profit_cents, None).await;
+                self.record_shadow_reject(
+                    &req,
+                    &pair,
+                    max_contracts,
+                    "kalshi_ratio",
+                    "filter",
+                    profit_cents,
+                    None,
+                )
+                .await;
                 self.release_in_flight(market_id);
                 return Ok(ExecutionResult {
                     market_id,
@@ -2418,7 +2744,16 @@ impl ExecutionEngine {
                             );
                         }
                     }
-                    self.record_shadow_reject(&req, &pair, max_contracts, "thin_depth", "filter", profit_cents, None).await;
+                    self.record_shadow_reject(
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "thin_depth",
+                        "filter",
+                        profit_cents,
+                        None,
+                    )
+                    .await;
                     self.release_in_flight(market_id);
                     return Ok(ExecutionResult {
                         market_id,
@@ -2454,7 +2789,16 @@ impl ExecutionEngine {
                             );
                         }
                     }
-                    self.record_shadow_reject(&req, &pair, max_contracts, "wide_spread", "filter", profit_cents, None).await;
+                    self.record_shadow_reject(
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "wide_spread",
+                        "filter",
+                        profit_cents,
+                        None,
+                    )
+                    .await;
                     self.release_in_flight(market_id);
                     return Ok(ExecutionResult {
                         market_id,
@@ -2486,7 +2830,16 @@ impl ExecutionEngine {
                             );
                         }
                     }
-                    self.record_shadow_reject(&req, &pair, max_contracts, "dynamic_wide_spread", "filter", profit_cents, None).await;
+                    self.record_shadow_reject(
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "dynamic_wide_spread",
+                        "filter",
+                        profit_cents,
+                        None,
+                    )
+                    .await;
                     self.release_in_flight(market_id);
                     return Ok(ExecutionResult {
                         market_id,
@@ -2667,10 +3020,12 @@ impl ExecutionEngine {
                     let kalshi_cost = maker_qty * confirmed.kalshi_exec_price_cents;
                     let poly_cost = maker_qty * confirmed.poly_max_price_cents;
                     if self.kalshi_balance_cents.load(Ordering::Relaxed) != i64::MAX {
-                        self.kalshi_balance_cents.fetch_sub(kalshi_cost, Ordering::Relaxed);
+                        self.kalshi_balance_cents
+                            .fetch_sub(kalshi_cost, Ordering::Relaxed);
                     }
                     if self.poly_balance_cents.load(Ordering::Relaxed) != i64::MAX {
-                        self.poly_balance_cents.fetch_sub(poly_cost, Ordering::Relaxed);
+                        self.poly_balance_cents
+                            .fetch_sub(poly_cost, Ordering::Relaxed);
                     }
                 }
                 let maker_req = crate::maker::MakerRestRequest {
@@ -2696,7 +3051,11 @@ impl ExecutionEngine {
                     success: accepted,
                     profit_cents,
                     latency_ns: latency_to_exec,
-                    error: Some(if accepted { "MAKER_REST" } else { "MAKER_REJECTED" }),
+                    error: Some(if accepted {
+                        "MAKER_REST"
+                    } else {
+                        "MAKER_REJECTED"
+                    }),
                 });
             }
         }
@@ -2766,7 +3125,7 @@ impl ExecutionEngine {
         }
 
         let result = self
-            .execute_both_legs_async(&req, &pair, max_contracts, &confirmed)
+            .execute_both_legs_async(&trade_id, &req, &pair, max_contracts, &confirmed)
             .await;
 
         // Release in-flight: use longer failure cooldown if hedge failed, normal delay otherwise
@@ -2800,6 +3159,30 @@ impl ExecutionEngine {
                 let full_fill = yes_filled > 0 && no_filled > 0 && fill_diff <= 1;
                 let success = matched > 0;
                 let actual_profit = matched as i16 * 100 - (yes_cost + no_cost) as i16;
+                let outcome_label = if full_fill {
+                    "full_fill"
+                } else if yes_filled > 0 || no_filled > 0 {
+                    "partial_or_unhedged"
+                } else {
+                    "no_fill"
+                };
+                if yes_filled > 0 || no_filled > 0 {
+                    self.record_completed_live_attempt(&trade_id, outcome_label);
+                }
+                self.emit_trade_event(
+                    &trade_id,
+                    &req,
+                    &pair,
+                    max_contracts,
+                    yes_filled,
+                    no_filled,
+                    yes_cost,
+                    no_cost,
+                    &yes_order_id,
+                    &no_order_id,
+                    actual_profit,
+                    outcome_label,
+                );
                 if !order_debug {
                     if full_fill {
                         info!("[EXEC] ✅{} / {} contracts filled", matched, max_contracts);
@@ -3250,6 +3633,7 @@ Type: {:?}",
             Err(e) => {
                 // Surface the real execution error — previously discarded as `_e`,
                 // which left "Execution failed" with no diagnosable cause.
+                let err_msg = e.to_string();
                 warn!(
                     "[EXEC] ❌ execution error for {} ({:?}): {:#}",
                     pair.description, req.arb_type, e
@@ -3259,8 +3643,28 @@ Type: {:?}",
                 final_record.outcome = TradeOutcome::OrderFailed;
                 self.analytics.record(final_record);
 
-                // Auto-blacklist: record error as failure
-                {
+                let neutral_error = crate::crypto_safety::is_neutral_reject(&err_msg)
+                    || err_msg.contains("below minimum notional")
+                    || err_msg.contains("poly_min_notional")
+                    || err_msg.contains("strike_unknown")
+                    || err_msg.contains("bad_strike_direction");
+
+                self.emit_reject_event(
+                    &trade_id,
+                    &req,
+                    &pair,
+                    max_contracts,
+                    if neutral_error {
+                        "neutral_execution_reject"
+                    } else {
+                        "execution_error"
+                    },
+                    "execution",
+                    Some(serde_json::json!({ "error": err_msg.clone() })),
+                );
+
+                // Auto-blacklist: record only venue/execution errors as failures.
+                if !neutral_error {
                     let cooldown = self.failure_tracker.lock().await.record_failure(market_id);
                     if !cooldown.is_zero() {
                         let fail_count = self.failure_tracker.lock().await.failure_count(market_id);
@@ -3271,9 +3675,16 @@ Type: {:?}",
                             fail_count
                         );
                     }
+                } else {
+                    debug!(
+                        "[EXEC] Neutral execution reject for {} did not count toward blacklist: {}",
+                        pair.description, err_msg
+                    );
                 }
 
-                self.circuit_breaker.record_error().await;
+                if !neutral_error {
+                    self.circuit_breaker.record_error().await;
+                }
                 Ok(ExecutionResult {
                     market_id,
                     success: false,
@@ -3382,6 +3793,7 @@ Type: {:?}",
 
     async fn execute_both_legs_async(
         &self,
+        trade_id: &str,
         req: &FastExecutionRequest,
         pair: &MarketPair,
         contracts: i64,
@@ -3552,9 +3964,13 @@ Type: {:?}",
                             resp.order.filled_count(),
                             resp.order.remaining_count_val(),
                             resp.order.order_id
-                        );
+                                    );
                                     let filled = resp.order.filled_count();
-                                    let cost = resp.order.total_fill_cost_cents();
+                                    let cost =
+                                        crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                            filled,
+                                            resp.order.total_fill_cost_cents(),
+                                        );
                                     (filled, cost, resp.order.order_id)
                                 }
                                 Err(e) => {
@@ -3666,9 +4082,12 @@ Type: {:?}",
                         resp.order.filled_count(),
                         resp.order.remaining_count_val(),
                         resp.order.order_id
-                    );
+                                );
                                 let filled = resp.order.filled_count();
-                                let cost = resp.order.total_fill_cost_cents();
+                                let cost = crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                    filled,
+                                    resp.order.total_fill_cost_cents(),
+                                );
                                 (filled, cost, resp.order.order_id)
                             }
                             Err(e) => {
@@ -3685,9 +4104,11 @@ Type: {:?}",
                     let min_profit: i16 = min_profit_for_league(&pair.league);
 
                     let kalshi_cost_per_contract =
-                        (kalshi_cost + kalshi_filled - 1) / kalshi_filled;
-                    let poly_price_to_use =
-                        (100 - min_profit as i64 - kalshi_cost_per_contract).clamp(1, 99) as u16;
+                        crate::crypto_safety::avg_cost_ceil(kalshi_cost, kalshi_filled);
+                    let poly_price_to_use = crate::crypto_safety::poly_hedge_price_from_kalshi_cost(
+                        kalshi_cost_per_contract,
+                        min_profit as i64,
+                    ) as u16;
 
                     let poly_notional = (kalshi_filled as f64) * (poly_price_to_use as f64) / 100.0;
                     if poly_notional < 1.0 {
@@ -3703,17 +4124,16 @@ Type: {:?}",
                             "yes"
                         };
                         let entry_cost = (100 - confirmed.kalshi_sell_limit).clamp(1, 99);
-                        let unwind_max_slippage: i64 = std::env::var(
-                            "EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE",
-                        )
-                        .ok()
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .unwrap_or_else(|| {
-                            warn!(
+                        let unwind_max_slippage: i64 =
+                            std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                                .ok()
+                                .and_then(|v| v.parse::<i64>().ok())
+                                .unwrap_or_else(|| {
+                                    warn!(
                                 "[EXEC] EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE not set, defaulting to 5c"
                             );
-                            5
-                        });
+                                    5
+                                });
                         let unwind_limit = (entry_cost - unwind_max_slippage).clamp(1, 99);
                         warn!(
                 "[EXEC][KALSHI-FIRST] ⚠️ Selling {} {} @{}c to unwind (entry={}c, sell was @{}c)",
@@ -3742,9 +4162,12 @@ Type: {:?}",
                                 // daily-loss breaker, which previously never saw unwind losses.
                                 if bb_filled > 0 && kalshi_filled > 0 {
                                     self.circuit_breaker.record_realized_pnl_cents(
-                                        100 * bb_filled
-                                            - kalshi_cost * bb_filled / kalshi_filled
-                                            - bb_cost,
+                                        crate::crypto_safety::unwind_pnl_cents(
+                                            kalshi_cost,
+                                            kalshi_filled,
+                                            bb_cost,
+                                            bb_filled,
+                                        ),
                                     );
                                 }
                                 if unfilled > 0 {
@@ -3763,8 +4186,7 @@ Type: {:?}",
                                     {
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
-                                            let mkt_cost =
-                                                mkt_resp.order.total_fill_cost_cents();
+                                            let mkt_cost = mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -3772,9 +4194,12 @@ Type: {:?}",
                                 );
                                             if mkt_filled > 0 && kalshi_filled > 0 {
                                                 self.circuit_breaker.record_realized_pnl_cents(
-                                                    100 * mkt_filled
-                                                        - kalshi_cost * mkt_filled / kalshi_filled
-                                                        - mkt_cost,
+                                                    crate::crypto_safety::unwind_pnl_cents(
+                                                        kalshi_cost,
+                                                        kalshi_filled,
+                                                        mkt_cost,
+                                                        mkt_filled,
+                                                    ),
                                                 );
                                             }
                                             if still_open > 0 {
@@ -3809,6 +4234,10 @@ Type: {:?}",
                                     .insert(pair.kalshi_market_ticker.to_string());
                             }
                         }
+                        self.record_completed_live_attempt(
+                            trade_id,
+                            "forced_unwind_poly_min_notional",
+                        );
                         return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
                     }
 
@@ -4006,9 +4435,12 @@ Type: {:?}",
                                 // daily-loss breaker, which previously never saw unwind losses.
                                 if bb_filled > 0 && kalshi_filled > 0 {
                                     self.circuit_breaker.record_realized_pnl_cents(
-                                        100 * bb_filled
-                                            - kalshi_cost * bb_filled / kalshi_filled
-                                            - bb_cost,
+                                        crate::crypto_safety::unwind_pnl_cents(
+                                            kalshi_cost,
+                                            kalshi_filled,
+                                            bb_cost,
+                                            bb_filled,
+                                        ),
                                     );
                                 }
                                 if unfilled > 0 {
@@ -4027,8 +4459,7 @@ Type: {:?}",
                                     {
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
-                                            let mkt_cost =
-                                                mkt_resp.order.total_fill_cost_cents();
+                                            let mkt_cost = mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -4036,9 +4467,12 @@ Type: {:?}",
                                 );
                                             if mkt_filled > 0 && kalshi_filled > 0 {
                                                 self.circuit_breaker.record_realized_pnl_cents(
-                                                    100 * mkt_filled
-                                                        - kalshi_cost * mkt_filled / kalshi_filled
-                                                        - mkt_cost,
+                                                    crate::crypto_safety::unwind_pnl_cents(
+                                                        kalshi_cost,
+                                                        kalshi_filled,
+                                                        mkt_cost,
+                                                        mkt_filled,
+                                                    ),
                                                 );
                                             }
                                             if still_open > 0 {
@@ -4074,6 +4508,7 @@ Type: {:?}",
                             }
                         }
                         // Return (0, 0) so auto_close_background doesn't try to close again
+                        self.record_completed_live_attempt(trade_id, "forced_unwind_poly_failed");
                         return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
                     }
 
@@ -4123,9 +4558,13 @@ Type: {:?}",
                             resp.order.filled_count(),
                             resp.order.remaining_count_val(),
                             resp.order.order_id
-                        );
+                                        );
                                         let filled = resp.order.filled_count();
-                                        let cost = resp.order.total_fill_cost_cents();
+                                        let cost =
+                                            crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                                filled,
+                                                resp.order.total_fill_cost_cents(),
+                                            );
                                         (filled, cost, resp.order.order_id)
                                     }
                                     Err(e) => {
@@ -4582,9 +5021,12 @@ Type: {:?}",
                     resp.order.filled_count(),
                     resp.order.remaining_count_val(),
                     resp.order.order_id
-                );
+                                    );
                             let filled = resp.order.filled_count();
-                            let cost = resp.order.total_fill_cost_cents();
+                            let cost = crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                filled,
+                                resp.order.total_fill_cost_cents(),
+                            );
                             (filled, cost, resp.order.order_id)
                         }
                         Err(e) => {
@@ -5136,9 +5578,13 @@ P&L: {}{}c",
                             resp.order.filled_count(),
                             resp.order.remaining_count_val(),
                             resp.order.order_id
-                        );
+                                    );
                                     let filled = resp.order.filled_count();
-                                    let cost = resp.order.total_fill_cost_cents();
+                                    let cost =
+                                        crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                            filled,
+                                            resp.order.total_fill_cost_cents(),
+                                        );
                                     (filled, cost, resp.order.order_id)
                                 }
                                 Err(e) => {
@@ -5251,7 +5697,10 @@ P&L: {}{}c",
                         resp.order.order_id
                     );
                                 let filled = resp.order.filled_count();
-                                let cost = resp.order.total_fill_cost_cents();
+                                let cost = crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                    filled,
+                                    resp.order.total_fill_cost_cents(),
+                                );
                                 (filled, cost, resp.order.order_id)
                             }
                             Err(e) => {
@@ -5268,9 +5717,11 @@ P&L: {}{}c",
                     let min_profit: i16 = min_profit_for_league(&pair.league);
 
                     let kalshi_cost_per_contract =
-                        (kalshi_cost + kalshi_filled - 1) / kalshi_filled;
-                    let poly_price_to_use =
-                        (100 - min_profit as i64 - kalshi_cost_per_contract).clamp(1, 99) as u16;
+                        crate::crypto_safety::avg_cost_ceil(kalshi_cost, kalshi_filled);
+                    let poly_price_to_use = crate::crypto_safety::poly_hedge_price_from_kalshi_cost(
+                        kalshi_cost_per_contract,
+                        min_profit as i64,
+                    ) as u16;
 
                     let poly_notional = (kalshi_filled as f64) * (poly_price_to_use as f64) / 100.0;
                     if poly_notional < 1.0 {
@@ -5286,17 +5737,16 @@ P&L: {}{}c",
                             "yes"
                         };
                         let entry_cost = (100 - confirmed.kalshi_sell_limit).clamp(1, 99);
-                        let unwind_max_slippage: i64 = std::env::var(
-                            "EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE",
-                        )
-                        .ok()
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .unwrap_or_else(|| {
-                            warn!(
+                        let unwind_max_slippage: i64 =
+                            std::env::var("EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE")
+                                .ok()
+                                .and_then(|v| v.parse::<i64>().ok())
+                                .unwrap_or_else(|| {
+                                    warn!(
                                 "[EXEC] EXEC_KALSHI_BUYBACK_MAX_SLIPPAGE not set, defaulting to 5c"
                             );
-                            5
-                        });
+                                    5
+                                });
                         let unwind_limit = (entry_cost - unwind_max_slippage).clamp(1, 99);
                         warn!(
                 "[EXEC][KALSHI-FIRST] ⚠️ Selling {} {} @{}c to unwind (entry={}c, sell was @{}c)",
@@ -5325,9 +5775,12 @@ P&L: {}{}c",
                                 // daily-loss breaker, which previously never saw unwind losses.
                                 if bb_filled > 0 && kalshi_filled > 0 {
                                     self.circuit_breaker.record_realized_pnl_cents(
-                                        100 * bb_filled
-                                            - kalshi_cost * bb_filled / kalshi_filled
-                                            - bb_cost,
+                                        crate::crypto_safety::unwind_pnl_cents(
+                                            kalshi_cost,
+                                            kalshi_filled,
+                                            bb_cost,
+                                            bb_filled,
+                                        ),
                                     );
                                 }
                                 if unfilled > 0 {
@@ -5346,8 +5799,7 @@ P&L: {}{}c",
                                     {
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
-                                            let mkt_cost =
-                                                mkt_resp.order.total_fill_cost_cents();
+                                            let mkt_cost = mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -5355,9 +5807,12 @@ P&L: {}{}c",
                                 );
                                             if mkt_filled > 0 && kalshi_filled > 0 {
                                                 self.circuit_breaker.record_realized_pnl_cents(
-                                                    100 * mkt_filled
-                                                        - kalshi_cost * mkt_filled / kalshi_filled
-                                                        - mkt_cost,
+                                                    crate::crypto_safety::unwind_pnl_cents(
+                                                        kalshi_cost,
+                                                        kalshi_filled,
+                                                        mkt_cost,
+                                                        mkt_filled,
+                                                    ),
                                                 );
                                             }
                                             if still_open > 0 {
@@ -5392,6 +5847,10 @@ P&L: {}{}c",
                                     .insert(pair.kalshi_market_ticker.to_string());
                             }
                         }
+                        self.record_completed_live_attempt(
+                            trade_id,
+                            "forced_unwind_poly_min_notional",
+                        );
                         return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
                     }
 
@@ -5610,8 +6069,7 @@ P&L: {}{}c",
                                     {
                                         Ok(mkt_resp) => {
                                             let mkt_filled = mkt_resp.order.filled_count();
-                                            let mkt_cost =
-                                                mkt_resp.order.total_fill_cost_cents();
+                                            let mkt_cost = mkt_resp.order.total_fill_cost_cents();
                                             let still_open = unfilled - mkt_filled;
                                             info!(
                                     "[EXEC][KALSHI-FIRST] Market unwind: {}/{} filled, cost={}c",
@@ -5657,6 +6115,7 @@ P&L: {}{}c",
                             }
                         }
                         // Return (0, 0) so auto_close_background doesn't try to close again
+                        self.record_completed_live_attempt(trade_id, "forced_unwind_poly_failed");
                         return Ok((0, 0, 0, 0, String::new(), kalshi_order_id, 0.0, 0.0));
                     }
 
@@ -5706,9 +6165,13 @@ P&L: {}{}c",
                             resp.order.filled_count(),
                             resp.order.remaining_count_val(),
                             resp.order.order_id
-                        );
+                                        );
                                         let filled = resp.order.filled_count();
-                                        let cost = resp.order.total_fill_cost_cents();
+                                        let cost =
+                                            crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                                filled,
+                                                resp.order.total_fill_cost_cents(),
+                                            );
                                         (filled, cost, resp.order.order_id)
                                     }
                                     Err(e) => {
@@ -6165,9 +6628,12 @@ P&L: {}{}c",
                     resp.order.filled_count(),
                     resp.order.remaining_count_val(),
                     resp.order.order_id
-                );
+                            );
                             let filled = resp.order.filled_count();
-                            let cost = resp.order.total_fill_cost_cents();
+                            let cost = crate::crypto_safety::kalshi_sell_economic_cost_cents(
+                                filled,
+                                resp.order.total_fill_cost_cents(),
+                            );
                             (filled, cost, resp.order.order_id)
                         }
                         Err(e) => {
@@ -7364,13 +7830,35 @@ mod sizing_tests {
     #[test]
     fn paper_account_locks_cash_and_rejects_when_bankroll_is_used() {
         let mut paper = test_paper_account(false);
-        let first = paper.apply("hedge_filled", 50, 20, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000);
+        let first = paper.apply(
+            "hedge_filled",
+            50,
+            20,
+            PaperVenue::Kalshi,
+            50,
+            45,
+            i64::MAX,
+            i64::MAX,
+            "nba",
+            1_000,
+        );
         assert!(!first.rejected);
         assert_eq!(paper.poly_cash_cents, 1_000);
         assert_eq!(paper.kalshi_cash_cents, 1_100);
         assert_eq!(paper.expected_net_cents, 50);
 
-        let second = paper.apply("hedge_filled", 50, 30, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000);
+        let second = paper.apply(
+            "hedge_filled",
+            50,
+            30,
+            PaperVenue::Kalshi,
+            50,
+            45,
+            i64::MAX,
+            i64::MAX,
+            "nba",
+            1_000,
+        );
         assert!(second.rejected);
         assert_eq!(second.outcome, "paper_insufficient_balance");
         assert_eq!(paper.rejected, 1);
@@ -7379,7 +7867,18 @@ mod sizing_tests {
     #[test]
     fn paper_account_live_preflight_rejects_unknown_balance() {
         let mut paper = test_paper_account(true);
-        let result = paper.apply("hedge_filled", 20, 10, PaperVenue::Kalshi, 50, 45, i64::MAX, 10_000, "nba", 1_000);
+        let result = paper.apply(
+            "hedge_filled",
+            20,
+            10,
+            PaperVenue::Kalshi,
+            50,
+            45,
+            i64::MAX,
+            10_000,
+            "nba",
+            1_000,
+        );
         assert!(result.rejected);
         assert_eq!(result.outcome, "preflight_failed");
         assert_eq!(paper.preflight_failed, 1);
@@ -7389,8 +7888,18 @@ mod sizing_tests {
     fn paper_account_rejections_never_mutate_cash_or_pnl() {
         // Preflight rejection: balances and expected P&L untouched.
         let mut paper = test_paper_account(true);
-        let result =
-            paper.apply("hedge_filled", 20, 10, PaperVenue::Kalshi, 50, 45, i64::MAX, 10_000, "nba", 1_000);
+        let result = paper.apply(
+            "hedge_filled",
+            20,
+            10,
+            PaperVenue::Kalshi,
+            50,
+            45,
+            i64::MAX,
+            10_000,
+            "nba",
+            1_000,
+        );
         assert!(result.rejected);
         assert_eq!(result.pnl_cents, 0);
         assert_eq!(paper.poly_cash_cents, 2_000);
@@ -7401,8 +7910,18 @@ mod sizing_tests {
 
         // Insufficient paper bankroll: same invariants.
         let mut paper = test_paper_account(false);
-        let result =
-            paper.apply("hedge_filled", 500, 100, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000);
+        let result = paper.apply(
+            "hedge_filled",
+            500,
+            100,
+            PaperVenue::Kalshi,
+            50,
+            45,
+            i64::MAX,
+            i64::MAX,
+            "nba",
+            1_000,
+        );
         assert!(result.rejected);
         assert_eq!(result.pnl_cents, 0);
         assert_eq!(paper.poly_cash_cents, 2_000);
@@ -7415,7 +7934,16 @@ mod sizing_tests {
         let mut paper = test_paper_account(false);
         // 20 contracts @ 50c poly / 45c kalshi: locks 1000c + 900c
         let r = paper.apply(
-            "hedge_filled", 50, 20, PaperVenue::Kalshi, 50, 45, i64::MAX, i64::MAX, "nba", 1_000,
+            "hedge_filled",
+            50,
+            20,
+            PaperVenue::Kalshi,
+            50,
+            45,
+            i64::MAX,
+            i64::MAX,
+            "nba",
+            1_000,
         );
         assert!(!r.rejected);
         assert_eq!(paper.poly_cash_cents, 1_000);
@@ -7469,13 +7997,19 @@ mod sizing_tests {
     #[test]
     fn jsonl_writer_injects_run_metadata() {
         let path = temp_jsonl_path("run_meta");
-        append_shadow_jsonl(path.to_str().unwrap(), serde_json::json!({"outcome": "rejected"}))
-            .unwrap();
+        append_shadow_jsonl(
+            path.to_str().unwrap(),
+            serde_json::json!({"outcome": "rejected"}),
+        )
+        .unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         let row: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
         assert_eq!(row["run_id"], run_info().run_id.as_str());
         assert_eq!(row["pid"], serde_json::json!(run_info().pid));
-        assert_eq!(row["proc_start_ms"], serde_json::json!(run_info().proc_start_ms));
+        assert_eq!(
+            row["proc_start_ms"],
+            serde_json::json!(run_info().proc_start_ms)
+        );
         assert_eq!(row["outcome"], "rejected");
         let _ = std::fs::remove_file(&path);
     }
@@ -7521,8 +8055,11 @@ mod sizing_tests {
         // Simulate a writer killed mid-row: partial line, no trailing newline —
         // the exact shape of the 2026-06-11 corruption.
         std::fs::write(&path, "{\"arb_type\":\"PolyYesKalshiNo\",\"").unwrap();
-        append_shadow_jsonl(path.to_str().unwrap(), serde_json::json!({"outcome": "rejected"}))
-            .unwrap();
+        append_shadow_jsonl(
+            path.to_str().unwrap(),
+            serde_json::json!({"outcome": "rejected"}),
+        )
+        .unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2);

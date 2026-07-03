@@ -5,12 +5,14 @@
 
 use anyhow::Result;
 use chrono::{
-    Local, Datelike, Duration as ChronoDuration, TimeZone, Utc, Timelike,
-    NaiveDate, NaiveDateTime, NaiveTime, Weekday, FixedOffset,
+    Datelike, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime,
+    TimeZone, Timelike, Utc, Weekday,
 };
 use futures_util::{stream, StreamExt};
-use governor::{Quota, RateLimiter, state::NotKeyed, clock::DefaultClock, middleware::NoOpMiddleware};
-use serde::{Serialize, Deserialize};
+use governor::{
+    clock::DefaultClock, middleware::NoOpMiddleware, state::NotKeyed, Quota, RateLimiter,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -19,10 +21,10 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::cache::TeamCache;
-use crate::config::{LeagueConfig, get_league_configs, get_league_config};
+use crate::config::{get_league_config, get_league_configs, LeagueConfig};
 use crate::kalshi::KalshiApiClient;
 use crate::polymarket::GammaClient;
-use crate::types::{MarketPair, MarketType, DiscoveryResult, KalshiMarket, KalshiEvent};
+use crate::types::{DiscoveryResult, KalshiEvent, KalshiMarket, MarketPair, MarketType};
 
 /// Max concurrent Gamma API requests
 /// Reduced to 1 to avoid Gamma API rate limits and eventual consistency issues
@@ -57,11 +59,26 @@ pub(crate) struct CoinConfig {
 }
 
 pub(crate) const COIN_CONFIGS: &[CoinConfig] = &[
-    CoinConfig { league: "btc", kalshi_series: "KXBTC15M" },
-    CoinConfig { league: "eth", kalshi_series: "KXETH15M" },
-    CoinConfig { league: "sol", kalshi_series: "KXSOL15M" },
-    CoinConfig { league: "xrp", kalshi_series: "KXXRP15M" },
-    CoinConfig { league: "doge", kalshi_series: "KXDOGE15M" },
+    CoinConfig {
+        league: "btc",
+        kalshi_series: "KXBTC15M",
+    },
+    CoinConfig {
+        league: "eth",
+        kalshi_series: "KXETH15M",
+    },
+    CoinConfig {
+        league: "sol",
+        kalshi_series: "KXSOL15M",
+    },
+    CoinConfig {
+        league: "xrp",
+        kalshi_series: "KXXRP15M",
+    },
+    CoinConfig {
+        league: "doge",
+        kalshi_series: "KXDOGE15M",
+    },
 ];
 
 pub(crate) fn coin_config(league: &str) -> Option<&'static CoinConfig> {
@@ -85,7 +102,8 @@ struct GammaLookupTask {
 }
 
 /// Type alias for Kalshi rate limiter
-type KalshiRateLimiter = RateLimiter<NotKeyed, governor::state::InMemoryState, DefaultClock, NoOpMiddleware>;
+type KalshiRateLimiter =
+    RateLimiter<NotKeyed, governor::state::InMemoryState, DefaultClock, NoOpMiddleware>;
 
 /// Persistent cache for discovered market pairs
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +118,8 @@ struct DiscoveryCache {
 
 impl DiscoveryCache {
     fn new(pairs: Vec<MarketPair>) -> Self {
-        let known_kalshi_tickers: Vec<String> = pairs.iter()
+        let known_kalshi_tickers: Vec<String> = pairs
+            .iter()
             .map(|p| p.kalshi_market_ticker.to_string())
             .collect();
         Self {
@@ -111,7 +130,9 @@ impl DiscoveryCache {
     }
 
     fn refresh_known_tickers(&mut self) {
-        self.known_kalshi_tickers = self.pairs.iter()
+        self.known_kalshi_tickers = self
+            .pairs
+            .iter()
             .map(|p| p.kalshi_market_ticker.to_string())
             .collect();
     }
@@ -143,7 +164,7 @@ pub struct DiscoveryClient {
     gamma: Arc<GammaClient>,
     pub team_cache: Arc<TeamCache>,
     kalshi_limiter: Arc<KalshiRateLimiter>,
-    kalshi_semaphore: Arc<Semaphore>,  // Global concurrency limit for Kalshi
+    kalshi_semaphore: Arc<Semaphore>, // Global concurrency limit for Kalshi
     gamma_semaphore: Arc<Semaphore>,
 }
 
@@ -175,7 +196,7 @@ impl DiscoveryClient {
         tokio::fs::write(DISCOVERY_CACHE_PATH, data).await?;
         Ok(())
     }
-    
+
     /// Discover all market pairs with caching support
     ///
     /// Strategy:
@@ -204,11 +225,14 @@ impl DiscoveryClient {
 
                 let age_secs = cache.age_secs();
                 let filtered = Self::apply_blacklist(cache.pairs);
-                info!("📂 Loaded {} pairs from cache (age: {}s)",
-                      filtered.len(), age_secs);
+                info!(
+                    "📂 Loaded {} pairs from cache (age: {}s)",
+                    filtered.len(),
+                    age_secs
+                );
                 return DiscoveryResult {
                     pairs: filtered,
-                    kalshi_events_found: 0,  // From cache
+                    kalshi_events_found: 0, // From cache
                     poly_matches: 0,
                     errors: vec![],
                 };
@@ -222,7 +246,10 @@ impl DiscoveryClient {
                     }
                 }
                 // Cache is stale - do incremental discovery
-                info!("📂 Cache expired (age: {}s), doing incremental refresh...", cache.age_secs());
+                info!(
+                    "📂 Cache expired (age: {}s), doing incremental refresh...",
+                    cache.age_secs()
+                );
                 return self.discover_incremental(leagues, cache).await;
             }
             None => {
@@ -278,13 +305,15 @@ impl DiscoveryClient {
         let configs: Vec<_> = if leagues.is_empty() {
             get_league_configs()
         } else {
-            leagues.iter()
+            leagues
+                .iter()
                 .filter_map(|l| get_league_config(l))
                 .collect()
         };
 
         // Parallel discovery across all leagues
-        let league_futures: Vec<_> = configs.iter()
+        let league_futures: Vec<_> = configs
+            .iter()
             .map(|config| self.discover_league(config, None))
             .collect();
 
@@ -303,7 +332,11 @@ impl DiscoveryClient {
     }
 
     /// Incremental discovery - merge cached pairs with newly discovered ones
-    async fn discover_incremental(&self, leagues: &[&str], mut cache: DiscoveryCache) -> DiscoveryResult {
+    async fn discover_incremental(
+        &self,
+        leagues: &[&str],
+        mut cache: DiscoveryCache,
+    ) -> DiscoveryResult {
         if any_coin_enabled(leagues) {
             let (removed, all_current) =
                 retain_coin_pairs_to_current_windows(leagues, &mut cache.pairs);
@@ -318,13 +351,15 @@ impl DiscoveryClient {
         let configs: Vec<_> = if leagues.is_empty() {
             get_league_configs()
         } else {
-            leagues.iter()
+            leagues
+                .iter()
                 .filter_map(|l| get_league_config(l))
                 .collect()
         };
 
         // Discover with filter for known tickers
-        let league_futures: Vec<_> = configs.iter()
+        let league_futures: Vec<_> = configs
+            .iter()
             .map(|config| self.discover_league(config, Some(&cache)))
             .collect();
 
@@ -336,7 +371,10 @@ impl DiscoveryClient {
 
         for league_result in league_results {
             for pair in league_result.pairs {
-                if !all_pairs.iter().any(|p| *p.kalshi_market_ticker == *pair.kalshi_market_ticker) {
+                if !all_pairs
+                    .iter()
+                    .any(|p| *p.kalshi_market_ticker == *pair.kalshi_market_ticker)
+                {
                     all_pairs.push(pair);
                     new_count += 1;
                 }
@@ -346,7 +384,10 @@ impl DiscoveryClient {
         if new_count > 0 {
             info!("🆕 Found {} new market pairs", new_count);
         } else {
-            info!("✅ No new markets found, using {} cached pairs", all_pairs.len());
+            info!(
+                "✅ No new markets found, using {} cached pairs",
+                all_pairs.len()
+            );
         }
 
         // Apply blacklist before saving/returning
@@ -395,10 +436,14 @@ impl DiscoveryClient {
             })
             .collect()
     }
-    
+
     /// Discover all market types for a single league (PARALLEL)
     /// If cache is provided, only discovers markets not already in cache
-    async fn discover_league(&self, config: &LeagueConfig, cache: Option<&DiscoveryCache>) -> DiscoveryResult {
+    async fn discover_league(
+        &self,
+        config: &LeagueConfig,
+        cache: Option<&DiscoveryCache>,
+    ) -> DiscoveryResult {
         info!("🔍 Discovering {} markets...", config.league_code);
 
         if let Some(coin) = coin_config(config.league_code) {
@@ -437,7 +482,10 @@ impl DiscoveryClient {
 
             let count = type_pairs.len();
             if count > 0 {
-                info!("  ✅ {} {}: {} pairs", config.league_code, market_type, count);
+                info!(
+                    "  ✅ {} {}: {} pairs",
+                    config.league_code, market_type, count
+                );
             }
             result.poly_matches += count;
             result.pairs.extend(type_pairs);
@@ -456,9 +504,16 @@ impl DiscoveryClient {
         let window = current_coin_window(coin);
 
         if let Some(c) = cache {
-            if c.pairs.iter().any(|p| is_coin_pair(p, coin) && p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)) {
+            if c.pairs.iter().any(|p| {
+                is_coin_pair(p, coin)
+                    && p.kalshi_event_ticker
+                        .eq_ignore_ascii_case(&window.kalshi_ticker)
+            }) {
                 if crate::config::discovery_logging_enabled() {
-                    info!("  ⏩ Skipping {} {} (already in cache)", league, window.kalshi_ticker);
+                    info!(
+                        "  ⏩ Skipping {} {} (already in cache)",
+                        league, window.kalshi_ticker
+                    );
                 }
                 return result;
             }
@@ -482,7 +537,10 @@ impl DiscoveryClient {
         }
         match self.kalshi.get_events(coin.kalshi_series, 50).await {
             Ok(events) => {
-                if let Some(event) = events.iter().find(|e| e.event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)) {
+                if let Some(event) = events
+                    .iter()
+                    .find(|e| e.event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker))
+                {
                     kalshi_event_ticker = event.event_ticker.clone();
                     {
                         let _permit = self.kalshi_semaphore.acquire().await.ok();
@@ -490,7 +548,10 @@ impl DiscoveryClient {
                     }
                     match self.kalshi.get_markets(&kalshi_event_ticker).await {
                         Ok(markets) => {
-                            if let Some(m) = markets.iter().find(|m| m.ticker.eq_ignore_ascii_case(&kalshi_event_ticker)) {
+                            if let Some(m) = markets
+                                .iter()
+                                .find(|m| m.ticker.eq_ignore_ascii_case(&kalshi_event_ticker))
+                            {
                                 kalshi_market_ticker = m.ticker.clone();
                                 kalshi_market = Some(m.clone());
                                 kalshi_ready = true;
@@ -505,7 +566,10 @@ impl DiscoveryClient {
                                     );
                                 }
                             } else {
-                                let msg = format!("{league}: no markets found for event {}", kalshi_event_ticker);
+                                let msg = format!(
+                                    "{league}: no markets found for event {}",
+                                    kalshi_event_ticker
+                                );
                                 result.errors.push(msg.clone());
                                 if crate::config::discovery_logging_enabled() {
                                     warn!("{}", msg);
@@ -513,7 +577,10 @@ impl DiscoveryClient {
                             }
                         }
                         Err(e) => {
-                            let msg = format!("{league}: Kalshi markets lookup failed for {}: {}", kalshi_event_ticker, e);
+                            let msg = format!(
+                                "{league}: Kalshi markets lookup failed for {}: {}",
+                                kalshi_event_ticker, e
+                            );
                             result.errors.push(msg.clone());
                             if crate::config::discovery_logging_enabled() {
                                 warn!("{}", msg);
@@ -607,10 +674,16 @@ impl DiscoveryClient {
                 }
 
                 result.pairs.push(MarketPair {
-                    pair_id: format!("{}-{}-{}", league, window.poly_slug, window.kalshi_ticker).into(),
+                    pair_id: format!("{}-{}-{}", league, window.poly_slug, window.kalshi_ticker)
+                        .into(),
                     league: league.into(),
                     market_type: MarketType::Moneyline,
-                    description: format!("{} 15m Up/Down (ends {})", league.to_uppercase(), window.end_label).into(),
+                    description: format!(
+                        "{} 15m Up/Down (ends {})",
+                        league.to_uppercase(),
+                        window.end_label
+                    )
+                    .into(),
                     kalshi_event_ticker: kalshi_event_ticker.into(),
                     kalshi_market_ticker: kalshi_market_ticker.into(),
                     poly_slug: window.poly_slug.into(),
@@ -619,6 +692,9 @@ impl DiscoveryClient {
                     poly_fee_bps: info.taker_fee_bps,
                     line_value: None,
                     team_suffix: None,
+                    kalshi_strike: kalshi_market.as_ref().and_then(|m| m.floor_strike),
+                    poly_strike: info.price_to_beat,
+                    poly_strike_self_referential: info.strike_self_referential,
                 });
                 result.poly_matches = 1;
             }
@@ -630,7 +706,10 @@ impl DiscoveryClient {
                 }
             }
             Err(e) => {
-                let msg = format!("{league}: Gamma lookup failed for {}: {}", window.poly_slug, e);
+                let msg = format!(
+                    "{league}: Gamma lookup failed for {}: {}",
+                    window.poly_slug, e
+                );
                 result.errors.push(msg.clone());
                 if crate::config::discovery_logging_enabled() {
                     warn!("{}", msg);
@@ -641,7 +720,10 @@ impl DiscoveryClient {
         result
     }
 
-    pub async fn discover_coin_pair(&self, coin: &'static CoinConfig) -> Result<Option<MarketPair>> {
+    pub async fn discover_coin_pair(
+        &self,
+        coin: &'static CoinConfig,
+    ) -> Result<Option<MarketPair>> {
         let result = self.discover_coin_15m(coin, None).await;
         if !result.errors.is_empty() && crate::config::discovery_logging_enabled() {
             for err in &result.errors {
@@ -650,8 +732,12 @@ impl DiscoveryClient {
         }
         Ok(result.pairs.into_iter().next())
     }
-    
-    fn get_series_for_type(&self, config: &LeagueConfig, market_type: MarketType) -> Vec<&'static str> {
+
+    fn get_series_for_type(
+        &self,
+        config: &LeagueConfig,
+        market_type: MarketType,
+    ) -> Vec<&'static str> {
         match market_type {
             MarketType::Moneyline => {
                 let mut series = Vec::with_capacity(1 + config.kalshi_series_game_extra.len());
@@ -682,7 +768,7 @@ impl DiscoveryClient {
             }
         }
     }
-    
+
     /// Discover markets for a specific series (PARALLEL Kalshi + Gamma lookups)
     /// If cache is provided, skips markets already in cache
     async fn discover_series(
@@ -694,19 +780,27 @@ impl DiscoveryClient {
     ) -> Result<Vec<MarketPair>> {
         // Fetch Kalshi events
         {
-            let _permit = self.kalshi_semaphore.acquire().await.map_err(|e| anyhow::anyhow!("semaphore closed: {}", e))?;
+            let _permit = self
+                .kalshi_semaphore
+                .acquire()
+                .await
+                .map_err(|e| anyhow::anyhow!("semaphore closed: {}", e))?;
             self.kalshi_limiter.until_ready().await;
         }
         let events_limit: u32 = 100;
         let events = self.kalshi.get_events(series, events_limit).await?;
         if crate::config::discovery_logging_enabled() {
-            info!("  📥 Kalshi returned {} events for series {}", events.len(), series);
+            info!(
+                "  📥 Kalshi returned {} events for series {}",
+                events.len(),
+                series
+            );
             for event in &events {
                 info!("    📍 Event: {} ({})", event.event_ticker, event.title);
             }
         }
 
-        // PHASE 2: Parallel market fetching 
+        // PHASE 2: Parallel market fetching
         let kalshi = self.kalshi.clone();
         let limiter = self.kalshi_limiter.clone();
         let semaphore = self.kalshi_semaphore.clone();
@@ -720,13 +814,17 @@ impl DiscoveryClient {
         if allowed_dates.is_empty() {
             allowed_dates.insert(get_today_kalshi_date());
         }
-        let parsed_events: Vec<_> = events.into_iter()
+        let parsed_events: Vec<_> = events
+            .into_iter()
             .filter_map(|event| {
                 if let Some(parsed) = parse_kalshi_event_ticker(&event.event_ticker) {
                     // Only include events within the lookahead window
                     if !allowed_dates.contains(&parsed.date) {
                         if crate::config::discovery_logging_enabled() {
-                            info!("  ⏩ Skipping {} (date {} outside lookahead window)", event.event_ticker, parsed.date);
+                            info!(
+                                "  ⏩ Skipping {} (date {} outside lookahead window)",
+                                event.event_ticker, parsed.date
+                            );
                         }
                         return None;
                     }
@@ -790,15 +888,21 @@ impl DiscoveryClient {
                     (parsed, Arc::new(event), markets_result)
                 }
             })
-            .buffer_unordered(KALSHI_GLOBAL_CONCURRENCY * 2)  // Allow some buffering, semaphore is the real limit
+            .buffer_unordered(KALSHI_GLOBAL_CONCURRENCY * 2) // Allow some buffering, semaphore is the real limit
             .collect()
             .await;
 
         // Collect all (event, market) pairs
-        let requires_cache_match =
-            matches!(config.poly_prefix, "cbb" | "ncaaf" | "wnba" | "kbo" | "fifwc");
-        let mut event_markets: Vec<(ParsedKalshiTicker, Arc<KalshiEvent>, KalshiMarket, Option<Vec<String>>)> =
-            Vec::with_capacity(market_results.len() * 3);
+        let requires_cache_match = matches!(
+            config.poly_prefix,
+            "cbb" | "ncaaf" | "wnba" | "kbo" | "fifwc"
+        );
+        let mut event_markets: Vec<(
+            ParsedKalshiTicker,
+            Arc<KalshiEvent>,
+            KalshiMarket,
+            Option<Vec<String>>,
+        )> = Vec::with_capacity(market_results.len() * 3);
         for (parsed, event, markets_result) in market_results {
             match markets_result {
                 Ok(markets) => {
@@ -811,13 +915,19 @@ impl DiscoveryClient {
                             let date = match kalshi_date_from_event_start(&event) {
                                 Some(d) => d,
                                 None => {
-                                    warn!("  ⚠️ No event_start_time for {} - using today", event.event_ticker);
+                                    warn!(
+                                        "  ⚠️ No event_start_time for {} - using today",
+                                        event.event_ticker
+                                    );
                                     get_today_kalshi_date()
                                 }
                             };
                             if !allowed_dates.contains(&date) {
                                 if crate::config::discovery_logging_enabled() {
-                                    info!("  ⏩ Skipping {} (date {} outside lookahead window)", event.event_ticker, date);
+                                    info!(
+                                        "  ⏩ Skipping {} (date {} outside lookahead window)",
+                                        event.event_ticker, date
+                                    );
                                 }
                                 continue;
                             }
@@ -832,7 +942,10 @@ impl DiscoveryClient {
                             let mut codes: Vec<String> = uniq.into_iter().collect();
                             codes.sort();
                             if codes.len() != 2 {
-                                warn!("  ⚠️ Could not derive two team codes for {}", event.event_ticker);
+                                warn!(
+                                    "  ⚠️ Could not derive two team codes for {}",
+                                    event.event_ticker
+                                );
                                 continue;
                             }
                             ParsedKalshiTicker {
@@ -843,14 +956,20 @@ impl DiscoveryClient {
                         }
                     };
                     if requires_cache_match {
-                        if let Some((alt_team1, alt_team2)) =
-                            split_team_codes_with_cache(&self.team_cache, config.poly_prefix, &event.event_ticker)
-                        {
+                        if let Some((alt_team1, alt_team2)) = split_team_codes_with_cache(
+                            &self.team_cache,
+                            config.poly_prefix,
+                            &event.event_ticker,
+                        ) {
                             if parsed.team1 != alt_team1 || parsed.team2 != alt_team2 {
                                 if crate::config::discovery_logging_enabled() {
                                     info!(
                                         "    🔁 Re-split {} teams: {}+{} -> {}+{}",
-                                        event.event_ticker, parsed.team1, parsed.team2, alt_team1, alt_team2
+                                        event.event_ticker,
+                                        parsed.team1,
+                                        parsed.team2,
+                                        alt_team1,
+                                        alt_team2
                                     );
                                 }
                                 parsed.team1 = alt_team1;
@@ -858,22 +977,32 @@ impl DiscoveryClient {
                             }
                         }
                     }
-                    let ufc_codes = if config.poly_prefix == "ufc" && market_type == MarketType::Moneyline {
-                        let mut uniq = HashSet::new();
-                        for market in markets.iter() {
-                            if let Some(sfx) = extract_team_suffix(&market.ticker) {
-                                uniq.insert(sfx);
+                    let ufc_codes =
+                        if config.poly_prefix == "ufc" && market_type == MarketType::Moneyline {
+                            let mut uniq = HashSet::new();
+                            for market in markets.iter() {
+                                if let Some(sfx) = extract_team_suffix(&market.ticker) {
+                                    uniq.insert(sfx);
+                                }
                             }
-                        }
-                        let mut codes: Vec<String> = uniq.into_iter().collect();
-                        codes.sort();
-                        if codes.len() == 2 { Some(codes) } else { None }
-                    } else {
-                        None
-                    };
-                    let allow_moneyline_multi = is_nfl_champ_series && market_type == MarketType::Moneyline;
+                            let mut codes: Vec<String> = uniq.into_iter().collect();
+                            codes.sort();
+                            if codes.len() == 2 {
+                                Some(codes)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let allow_moneyline_multi =
+                        is_nfl_champ_series && market_type == MarketType::Moneyline;
                     if crate::config::discovery_logging_enabled() {
-                        info!("  📋 Event {}: {} markets", event.event_ticker, markets.len());
+                        info!(
+                            "  📋 Event {}: {} markets",
+                            event.event_ticker,
+                            markets.len()
+                        );
                         for market in markets.iter() {
                             info!("    🎯 Market: {} ({})", market.ticker, market.title);
                         }
@@ -894,7 +1023,10 @@ impl DiscoveryClient {
                         // We choose the market whose suffix matches parsed.team1 (the first team
                         // in the event ticker), and treat YES=team1, NO=team2.
                         if market_type == MarketType::Moneyline
-                            && matches!(config.poly_prefix, "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb" | "wnba" | "kbo")
+                            && matches!(
+                                config.poly_prefix,
+                                "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb" | "wnba" | "kbo"
+                            )
                             && !allow_moneyline_multi
                         {
                             if let Some(sfx) = extract_team_suffix(&market.ticker) {
@@ -914,7 +1046,10 @@ impl DiscoveryClient {
                             } else {
                                 // If there's no suffix, we can't safely align outcomes.
                                 if crate::config::discovery_logging_enabled() {
-                                    info!("      ⏩ Skipping {} (no team suffix found)", market.ticker);
+                                    info!(
+                                        "      ⏩ Skipping {} (no team suffix found)",
+                                        market.ticker
+                                    );
                                 }
                                 continue;
                             }
@@ -922,17 +1057,26 @@ impl DiscoveryClient {
 
                         // US spreads: keep home side only (Kalshi can list both sides)
                         if market_type == MarketType::Spread
-                            && matches!(config.poly_prefix, "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb")
+                            && matches!(
+                                config.poly_prefix,
+                                "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb"
+                            )
                         {
                             let Some(sfx) = extract_team_suffix(&market.ticker) else {
                                 if crate::config::discovery_logging_enabled() {
-                                    info!("      Skipping {} (no team suffix for spread)", market.ticker);
+                                    info!(
+                                        "      Skipping {} (no team suffix for spread)",
+                                        market.ticker
+                                    );
                                 }
                                 continue;
                             };
                             let Some(team_code) = extract_team_code_from_suffix(&sfx) else {
                                 if crate::config::discovery_logging_enabled() {
-                                    info!("      Skipping {} (unparseable spread suffix: {})", market.ticker, sfx);
+                                    info!(
+                                        "      Skipping {} (unparseable spread suffix: {})",
+                                        market.ticker, sfx
+                                    );
                                 }
                                 continue;
                             };
@@ -959,15 +1103,23 @@ impl DiscoveryClient {
                         if crate::config::discovery_logging_enabled() {
                             info!("      ✅ Queued for Polymarket lookup: {}", market.ticker);
                         }
-                        event_markets.push((parsed.clone(), event.clone(), market, ufc_codes.clone()));
+                        event_markets.push((
+                            parsed.clone(),
+                            event.clone(),
+                            market,
+                            ufc_codes.clone(),
+                        ));
                     }
                 }
                 Err(e) => {
-                    warn!("  ⚠️ Failed to get markets for {}: {}", event.event_ticker, e);
+                    warn!(
+                        "  ⚠️ Failed to get markets for {}: {}",
+                        event.event_ticker, e
+                    );
                 }
             }
         }
-        
+
         // Parallel Gamma lookups with semaphore
         // For leagues that require strict team cache matching (like CBB with many teams),
         // skip markets where either team isn't in the cache
@@ -977,56 +1129,75 @@ impl DiscoveryClient {
             .filter_map(|(mut parsed, event, market, ufc_codes)| {
                 // Check if both teams are in the cache (for leagues that require it)
                 if requires_cache_match {
-                    let mut has_team1 = self.team_cache.has_kalshi_team(config.poly_prefix, &parsed.team1);
-                    let mut has_team2 = self.team_cache.has_kalshi_team(config.poly_prefix, &parsed.team2);
+                    let mut has_team1 = self
+                        .team_cache
+                        .has_kalshi_team(config.poly_prefix, &parsed.team1);
+                    let mut has_team2 = self
+                        .team_cache
+                        .has_kalshi_team(config.poly_prefix, &parsed.team2);
 
                     if !has_team1 || !has_team2 {
-                        if let Some((alt_team1, alt_team2)) =
-                            split_team_codes_with_cache(&self.team_cache, config.poly_prefix, &event.event_ticker)
-                        {
+                        if let Some((alt_team1, alt_team2)) = split_team_codes_with_cache(
+                            &self.team_cache,
+                            config.poly_prefix,
+                            &event.event_ticker,
+                        ) {
                             if crate::config::discovery_logging_enabled() {
                                 info!(
                                     "      🔁 Re-split {} teams: {}+{} -> {}+{}",
-                                    event.event_ticker, parsed.team1, parsed.team2, alt_team1, alt_team2
+                                    event.event_ticker,
+                                    parsed.team1,
+                                    parsed.team2,
+                                    alt_team1,
+                                    alt_team2
                                 );
                             }
                             parsed.team1 = alt_team1;
                             parsed.team2 = alt_team2;
-                            has_team1 = self.team_cache.has_kalshi_team(config.poly_prefix, &parsed.team1);
-                            has_team2 = self.team_cache.has_kalshi_team(config.poly_prefix, &parsed.team2);
+                            has_team1 = self
+                                .team_cache
+                                .has_kalshi_team(config.poly_prefix, &parsed.team1);
+                            has_team2 = self
+                                .team_cache
+                                .has_kalshi_team(config.poly_prefix, &parsed.team2);
                         }
                     }
 
                     if !has_team1 || !has_team2 {
                         if crate::config::discovery_logging_enabled() {
-                            info!("      ⏩ Skipping {} (team not in cache: {}={} {}={})",
-                                market.ticker, parsed.team1, has_team1, parsed.team2, has_team2);
+                            info!(
+                                "      ⏩ Skipping {} (team not in cache: {}={} {}={})",
+                                market.ticker, parsed.team1, has_team1, parsed.team2, has_team2
+                            );
                         }
                         return None;
                     }
                 }
 
-                let allow_suffix_flip = (config.poly_prefix == "ufc" && market_type == MarketType::Moneyline)
+                let allow_suffix_flip = (config.poly_prefix == "ufc"
+                    && market_type == MarketType::Moneyline)
                     || (is_nfl_champ_series && market_type == MarketType::Moneyline);
-                let (kalshi_team1, kalshi_team2) = if config.poly_prefix == "ufc" && market_type == MarketType::Moneyline {
-                    if let Some(codes) = ufc_codes.as_ref() {
-                        if codes.len() == 2 {
-                            (codes[0].clone(), codes[1].clone())
+                let (kalshi_team1, kalshi_team2) =
+                    if config.poly_prefix == "ufc" && market_type == MarketType::Moneyline {
+                        if let Some(codes) = ufc_codes.as_ref() {
+                            if codes.len() == 2 {
+                                (codes[0].clone(), codes[1].clone())
+                            } else {
+                                (parsed.team1.clone(), parsed.team2.clone())
+                            }
                         } else {
                             (parsed.team1.clone(), parsed.team2.clone())
                         }
                     } else {
                         (parsed.team1.clone(), parsed.team2.clone())
-                    }
-                } else {
-                    (parsed.team1.clone(), parsed.team2.clone())
-                };
+                    };
 
-                let team_override = if config.poly_prefix == "ufc" && market_type == MarketType::Moneyline {
-                    Some((kalshi_team1.as_str(), kalshi_team2.as_str()))
-                } else {
-                    None
-                };
+                let team_override =
+                    if config.poly_prefix == "ufc" && market_type == MarketType::Moneyline {
+                        Some((kalshi_team1.as_str(), kalshi_team2.as_str()))
+                    } else {
+                        None
+                    };
 
                 let poly_slug = self.build_poly_slug(
                     config.poly_prefix,
@@ -1052,9 +1223,15 @@ impl DiscoveryClient {
                     None
                 };
                 if crate::config::discovery_logging_enabled() {
-                    info!("    🔗 Built slug: {} for market: {}", poly_slug, market.ticker);
+                    info!(
+                        "    🔗 Built slug: {} for market: {}",
+                        poly_slug, market.ticker
+                    );
                     if let Some(alt_slug) = poly_slug_alt.as_ref() {
-                        info!("    🔁 Alt slug: {} for market: {}", alt_slug, market.ticker);
+                        info!(
+                            "    🔁 Alt slug: {} for market: {}",
+                            alt_slug, market.ticker
+                        );
                     }
                 }
 
@@ -1073,8 +1250,8 @@ impl DiscoveryClient {
                 })
             })
             .collect();
-        
-        // Execute lookups in parallel 
+
+        // Execute lookups in parallel
         let pairs: Vec<MarketPair> = stream::iter(lookup_futures)
             .map(|task| {
                 let gamma = self.gamma.clone();
@@ -1086,13 +1263,19 @@ impl DiscoveryClient {
                     let mut slug_used = task.poly_slug.clone();
                     let mut used_alt = false;
                     if crate::config::discovery_logging_enabled() {
-                        info!("    🔍 Trying slug: {} for {}", task.poly_slug, task.market.ticker);
+                        info!(
+                            "    🔍 Trying slug: {} for {}",
+                            task.poly_slug, task.market.ticker
+                        );
                     }
                     let mut lookup_result = gamma.lookup_market(&task.poly_slug).await;
                     if matches!(lookup_result, Ok(None)) {
                         if let Some(alt_slug) = task.poly_slug_alt.as_ref() {
                             if crate::config::discovery_logging_enabled() {
-                                info!("    🔁 Trying alt slug: {} for {}", alt_slug, task.market.ticker);
+                                info!(
+                                    "    🔁 Trying alt slug: {} for {}",
+                                    alt_slug, task.market.ticker
+                                );
                             }
                             lookup_result = gamma.lookup_market(alt_slug).await;
                             if matches!(lookup_result, Ok(Some(_))) {
@@ -1124,7 +1307,9 @@ impl DiscoveryClient {
                                     };
                                     let suffix_code = extract_team_code_from_suffix(sfx)
                                         .unwrap_or_else(|| sfx.to_string());
-                                    if sfx == kalshi_team2_for_slug || suffix_code == *kalshi_team2_for_slug {
+                                    if sfx == kalshi_team2_for_slug
+                                        || suffix_code == *kalshi_team2_for_slug
+                                    {
                                         std::mem::swap(&mut poly_yes_token, &mut poly_no_token);
                                     }
                                 }
@@ -1133,7 +1318,11 @@ impl DiscoveryClient {
                                 pair_id: format!("{}-{}", slug_used, task.market.ticker).into(),
                                 league: task.league.into(),
                                 market_type: task.market_type,
-                                description: format!("{} - {}", task.event.title, task.market.title).into(),
+                                description: format!(
+                                    "{} - {}",
+                                    task.event.title, task.market.title
+                                )
+                                .into(),
                                 kalshi_event_ticker: task.event.event_ticker.clone().into(),
                                 kalshi_market_ticker: task.market.ticker.into(),
                                 poly_slug: slug_used.into(),
@@ -1142,6 +1331,9 @@ impl DiscoveryClient {
                                 poly_fee_bps: info.taker_fee_bps,
                                 line_value: task.market.floor_strike,
                                 team_suffix: team_suffix.map(|s| s.into()),
+                                kalshi_strike: None,
+                                poly_strike: None,
+                                poly_strike_self_referential: false,
                             })
                         }
                         Ok(None) => {
@@ -1166,10 +1358,10 @@ impl DiscoveryClient {
             .filter_map(|x| async { x })
             .collect()
             .await;
-        
+
         Ok(pairs)
     }
-    
+
     /// Build Polymarket slug from Kalshi event data
     fn build_poly_slug(
         &self,
@@ -1185,22 +1377,34 @@ impl DiscoveryClient {
         };
 
         // Convert Kalshi team codes to Polymarket codes using cache
-        let poly_team1 = self.team_cache.kalshi_to_poly(poly_prefix, kalshi_team1).unwrap();
-        let poly_team2 = self.team_cache.kalshi_to_poly(poly_prefix, kalshi_team2).unwrap();
+        let poly_team1 = self
+            .team_cache
+            .kalshi_to_poly(poly_prefix, kalshi_team1)
+            .unwrap();
+        let poly_team2 = self
+            .team_cache
+            .kalshi_to_poly(poly_prefix, kalshi_team2)
+            .unwrap();
 
-        tracing::debug!("    📝 Team mapping: {} → {} | {} → {}", kalshi_team1, poly_team1, kalshi_team2, poly_team2);
-        
+        tracing::debug!(
+            "    📝 Team mapping: {} → {} | {} → {}",
+            kalshi_team1,
+            poly_team1,
+            kalshi_team2,
+            poly_team2
+        );
+
         // Convert date from "25DEC27" to "2025-12-27"
         let date_str = kalshi_date_to_iso(&parsed.date);
-        
+
         // Base slug: league-team1-team2-date
         let base = format!("{}-{}-{}-{}", poly_prefix, poly_team1, poly_team2, date_str);
-        
+
         match market_type {
             MarketType::Moneyline => {
                 // Polymarket US sports moneylines (NBA/NFL/NHL/MLB/CFB) are typically a *single* market per game
                 // with two outcomes (team A / team B). In that case, the slug does NOT include an outcome suffix.
-                // 
+                //
                 // European soccer moneylines are often modeled as separate yes/no markets per outcome (team/draw),
                 // where the slug *does* include an outcome suffix.
                 //
@@ -1223,7 +1427,8 @@ impl DiscoveryClient {
                     } else if s == "tie" {
                         format!("{}-draw", base)
                     } else {
-                        let poly_suffix = self.team_cache
+                        let poly_suffix = self
+                            .team_cache
                             .kalshi_to_poly(poly_prefix, &suffix)
                             .unwrap_or_else(|| s);
                         format!("{}-{}", base, poly_suffix)
@@ -1233,10 +1438,8 @@ impl DiscoveryClient {
                 }
             }
             MarketType::Spread => {
-                let is_us_spread = matches!(
-                    poly_prefix,
-                    "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb"
-                );
+                let is_us_spread =
+                    matches!(poly_prefix, "nba" | "nfl" | "nhl" | "mlb" | "ncaaf" | "cbb");
                 if let Some(floor) = market.floor_strike {
                     let floor_str = format!("{:.1}", floor.abs()).replace(".", "pt");
                     if is_us_spread {
@@ -1325,7 +1528,9 @@ fn retain_coin_pairs_to_window(
     let mut has_current = false;
     pairs.retain(|p| {
         if is_coin_pair(p, coin) {
-            let keep = p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker);
+            let keep = p
+                .kalshi_event_ticker
+                .eq_ignore_ascii_case(&window.kalshi_ticker);
             if keep {
                 has_current = true;
             }
@@ -1340,7 +1545,10 @@ fn retain_coin_pairs_to_window(
 pub(crate) fn current_coin_window(coin: &CoinConfig) -> BtcWindow {
     let now = Utc::now();
     let start_ts = now.timestamp() - (now.timestamp().rem_euclid(COIN_WINDOW_SECS));
-    let start = Utc.timestamp_opt(start_ts, 0).single().unwrap_or_else(Utc::now);
+    let start = Utc
+        .timestamp_opt(start_ts, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
     coin_window_from_start(coin, start)
 }
 
@@ -1361,9 +1569,18 @@ fn format_kalshi_btc_end_label(end_utc: chrono::DateTime<Utc>) -> String {
     let local = end_utc.with_timezone(&offset);
     let year = local.year() % 100;
     let month = match local.month() {
-        1 => "JAN", 2 => "FEB", 3 => "MAR", 4 => "APR",
-        5 => "MAY", 6 => "JUN", 7 => "JUL", 8 => "AUG",
-        9 => "SEP", 10 => "OCT", 11 => "NOV", 12 => "DEC",
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        12 => "DEC",
         _ => "JAN",
     };
     let day = local.day();
@@ -1493,7 +1710,11 @@ fn kalshi_date_from_event_start(event: &KalshiEvent) -> Option<String> {
 }
 
 fn kalshi_date_from_epoch(ts: i64) -> Option<String> {
-    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    let secs = if ts > 1_000_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    };
     let dt = Utc.timestamp_opt(secs, 0).single()?;
     Some(kalshi_date_from_datetime(dt))
 }
@@ -1501,21 +1722,32 @@ fn kalshi_date_from_epoch(ts: i64) -> Option<String> {
 fn kalshi_date_from_datetime(dt: chrono::DateTime<Utc>) -> String {
     let year = dt.year() % 100;
     let month = match dt.month() {
-        1 => "JAN", 2 => "FEB", 3 => "MAR", 4 => "APR",
-        5 => "MAY", 6 => "JUN", 7 => "JUL", 8 => "AUG",
-        9 => "SEP", 10 => "OCT", 11 => "NOV", 12 => "DEC",
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        12 => "DEC",
         _ => "JAN",
     };
     let day = dt.day();
     format!("{:02}{}{:02}", year, month, day)
 }
 
-
 /// Split team codes with league-aware rules.
 /// US pro leagues (NBA/NFL/NHL/MLB) use 2-3 letter team codes in tickers.
 fn split_team_codes_for_series(series: &str, teams: &str) -> (String, String) {
     let upper_series = series.to_ascii_uppercase();
-    let is_us_pro = upper_series.contains("NBA") || upper_series.contains("NFL") || upper_series.contains("NHL") || upper_series.contains("MLB");
+    let is_us_pro = upper_series.contains("NBA")
+        || upper_series.contains("NFL")
+        || upper_series.contains("NHL")
+        || upper_series.contains("MLB");
     let is_ufc = upper_series.contains("UFC");
 
     if is_ufc {
@@ -1622,7 +1854,11 @@ fn split_team_codes(teams: &str) -> (String, String) {
 
 /// Attempt a cache-aware split for ambiguous team codes.
 /// Returns a split only if both teams exist in the cache.
-fn split_team_codes_with_cache(team_cache: &TeamCache, poly_prefix: &str, event_ticker: &str) -> Option<(String, String)> {
+fn split_team_codes_with_cache(
+    team_cache: &TeamCache,
+    poly_prefix: &str,
+    event_ticker: &str,
+) -> Option<(String, String)> {
     let teams = extract_teams_part_from_ticker(event_ticker)?;
     let len = teams.len();
 
@@ -1682,9 +1918,18 @@ fn get_today_kalshi_date() -> String {
     let today = Local::now();
     let year = today.year() % 100; // Get last 2 digits
     let month = match today.month() {
-        1 => "JAN", 2 => "FEB", 3 => "MAR", 4 => "APR",
-        5 => "MAY", 6 => "JUN", 7 => "JUL", 8 => "AUG",
-        9 => "SEP", 10 => "OCT", 11 => "NOV", 12 => "DEC",
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        12 => "DEC",
         _ => "JAN",
     };
     let day = today.day();
@@ -1696,9 +1941,18 @@ fn get_kalshi_date_offset(days_ahead: i64) -> String {
     let target = Local::now() + ChronoDuration::days(days_ahead);
     let year = target.year() % 100;
     let month = match target.month() {
-        1 => "JAN", 2 => "FEB", 3 => "MAR", 4 => "APR",
-        5 => "MAY", 6 => "JUN", 7 => "JUL", 8 => "AUG",
-        9 => "SEP", 10 => "OCT", 11 => "NOV", 12 => "DEC",
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        12 => "DEC",
         _ => "JAN",
     };
     let day = target.day();
@@ -1710,16 +1964,25 @@ fn kalshi_date_to_iso(kalshi_date: &str) -> String {
     if kalshi_date.len() != 7 {
         return kalshi_date.to_string();
     }
-    
+
     let year = format!("20{}", &kalshi_date[..2]);
     let month = match &kalshi_date[2..5].to_uppercase()[..] {
-        "JAN" => "01", "FEB" => "02", "MAR" => "03", "APR" => "04",
-        "MAY" => "05", "JUN" => "06", "JUL" => "07", "AUG" => "08",
-        "SEP" => "09", "OCT" => "10", "NOV" => "11", "DEC" => "12",
+        "JAN" => "01",
+        "FEB" => "02",
+        "MAR" => "03",
+        "APR" => "04",
+        "MAY" => "05",
+        "JUN" => "06",
+        "JUL" => "07",
+        "AUG" => "08",
+        "SEP" => "09",
+        "OCT" => "10",
+        "NOV" => "11",
+        "DEC" => "12",
         _ => "01",
     };
     let day = &kalshi_date[5..7];
-    
+
     format!("{}-{}-{}", year, month, day)
 }
 
@@ -1751,7 +2014,7 @@ fn extract_team_code_from_suffix(suffix: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     fn test_parse_kalshi_ticker() {
         let parsed = parse_kalshi_event_ticker("KXEPLGAME-25DEC27CFCAVL").unwrap();
@@ -1759,7 +2022,7 @@ mod tests {
         assert_eq!(parsed.team1, "CFC");
         assert_eq!(parsed.team2, "AVL");
     }
-    
+
     #[test]
     fn test_kalshi_date_to_iso() {
         assert_eq!(kalshi_date_to_iso("25DEC27"), "2025-12-27");

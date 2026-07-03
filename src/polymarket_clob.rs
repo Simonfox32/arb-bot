@@ -25,8 +25,7 @@ use tracing::{debug, info, warn};
 const USER_AGENT: &str = "py_clob_client";
 const MSG_TO_SIGN: &str = "This message attests that I control the given wallet";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
-const BYTES32_ZERO: &str =
-    "0x0000000000000000000000000000000000000000000000000000000000000000";
+const BYTES32_ZERO: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 // Allow tuning eventual-consistency polling without recompiling.
 const POLY_GET_ORDER_MAX_ATTEMPTS_DEFAULT: u32 = 24;
@@ -99,6 +98,34 @@ struct PolyPostOrderResponse {
     // Field name has varied in examples; accept common aliases.
     #[serde(rename = "orderID", alias = "orderId", alias = "order_id")]
     pub order_id: Option<String>,
+    #[serde(rename = "takingAmount", alias = "taking_amount")]
+    pub taking_amount: Option<String>,
+    #[serde(rename = "makingAmount", alias = "making_amount")]
+    pub making_amount: Option<String>,
+}
+
+fn post_matched_fill_from_amounts(
+    side: &str,
+    requested_size: f64,
+    limit_price: f64,
+    taking_amount: Option<&str>,
+    making_amount: Option<&str>,
+) -> (f64, f64, bool) {
+    let taking = taking_amount.and_then(|v| v.parse::<f64>().ok());
+    let making = making_amount.and_then(|v| v.parse::<f64>().ok());
+    if side.eq_ignore_ascii_case("BUY") {
+        match (taking, making) {
+            (Some(shares), Some(cost)) if shares > 0.0 && cost >= 0.0 => (shares, cost, true),
+            _ => (requested_size, requested_size * limit_price, false),
+        }
+    } else {
+        match (making, taking) {
+            (Some(shares), Some(proceeds)) if shares > 0.0 && proceeds >= 0.0 => {
+                (shares, proceeds, true)
+            }
+            _ => (requested_size, requested_size * limit_price, false),
+        }
+    }
 }
 
 // ============================================================================
@@ -1390,15 +1417,28 @@ impl SharedAsyncClient {
                 .unwrap_or(false)
             && fok_fast_ack_enabled()
         {
+            let (filled_size, fill_cost, fill_cost_is_actual) = post_matched_fill_from_amounts(
+                side,
+                size,
+                price,
+                parsed.taking_amount.as_deref(),
+                parsed.making_amount.as_deref(),
+            );
+            if filled_size > size + 0.001 {
+                warn!(
+                    "[POLY][ORDER] FOK fast-ack overfill from POST amounts: requested={:.6} filled={:.6} cost=${:.6} order_id={}",
+                    size, filled_size, fill_cost, order_id
+                );
+            }
             info!(
-                "[POLY][ORDER] FOK fast-ack: POST status=matched → filled={:.4} @{:.4} (worst-case cost, WS reconciles) order_id={}",
-                size, price, order_id
+                "[POLY][ORDER] FOK fast-ack: POST status=matched → filled={:.4} cost=${:.4} actual_amounts={} order_id={}",
+                filled_size, fill_cost, fill_cost_is_actual, order_id
             );
             return Ok(PolyFillAsync {
                 order_id,
-                filled_size: size,
-                fill_cost: size * price,
-                fill_cost_is_actual: false,
+                filled_size,
+                fill_cost,
+                fill_cost_is_actual,
                 associate_trades: vec![],
             });
         }
@@ -1993,6 +2033,15 @@ mod order_math_tests {
         // 3 shares @ 33.3c: notional 99.9c rounds *up* to $1.00 (ceil keeps FOK marketable)
         let (_, maker, _) = get_order_amounts_buy(3_000_000, 3330);
         assert_eq!(maker, 1_000_000);
+    }
+
+    #[test]
+    fn post_matched_buy_amounts_capture_real_overfill() {
+        let (filled, cost, actual) =
+            post_matched_fill_from_amounts("BUY", 8.0, 0.68, Some("22.666665"), Some("5.439999"));
+        assert!(actual);
+        assert!((filled - 22.666665).abs() < 0.000001);
+        assert!((cost - 5.439999).abs() < 0.000001);
     }
 
     #[test]

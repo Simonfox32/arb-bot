@@ -3,12 +3,12 @@
 //! This module provides the foundational types for market state management,
 //! orderbook representation, and arbitrage opportunity detection.
 
-use serde::{Deserialize, Serialize};
 use arc_swap::ArcSwapOption;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use rustc_hash::FxHashMap;
 
 // === Market Types ===
 
@@ -64,6 +64,16 @@ pub struct MarketPair {
     pub line_value: Option<f64>,
     /// Team suffix for team-specific markets
     pub team_suffix: Option<Arc<str>>,
+    /// Crypto strike from Kalshi floor_strike, when available.
+    #[serde(default)]
+    pub kalshi_strike: Option<f64>,
+    /// Crypto strike from Polymarket Gamma price_to_beat, when available.
+    #[serde(default)]
+    pub poly_strike: Option<f64>,
+    /// True when Polymarket wording resolves against the window-open price instead
+    /// of exposing a numeric strike.
+    #[serde(default)]
+    pub poly_strike_self_referential: bool,
 }
 
 /// Number of 15m crypto coin router slots (btc/eth/sol/xrp/doge + headroom).
@@ -90,11 +100,20 @@ impl BtcRouter {
         }
     }
 
-    pub fn update(&self, market_id: u16, kalshi_ticker: &str, poly_yes_token: &str, poly_no_token: &str) {
+    pub fn update(
+        &self,
+        market_id: u16,
+        kalshi_ticker: &str,
+        poly_yes_token: &str,
+        poly_no_token: &str,
+    ) {
         self.market_id.store(market_id as u32, Ordering::Release);
-        self.kalshi_hash.store(fxhash_str(kalshi_ticker), Ordering::Release);
-        self.poly_yes_hash.store(fxhash_str(poly_yes_token), Ordering::Release);
-        self.poly_no_hash.store(fxhash_str(poly_no_token), Ordering::Release);
+        self.kalshi_hash
+            .store(fxhash_str(kalshi_ticker), Ordering::Release);
+        self.poly_yes_hash
+            .store(fxhash_str(poly_yes_token), Ordering::Release);
+        self.poly_no_hash
+            .store(fxhash_str(poly_no_token), Ordering::Release);
         self.enabled.store(true, Ordering::Release);
     }
 
@@ -178,12 +197,19 @@ pub fn poly_fee_bps_for_pair(pair: &MarketPair) -> u16 {
     }
 }
 
-
 /// Pack orderbook state into a single u64 for atomic operations.
 /// Bit layout: [yes_ask:16][no_ask:16][yes_size:16][no_size:16]
 #[inline(always)]
-pub fn pack_orderbook(yes_ask: PriceCents, no_ask: PriceCents, yes_size: SizeCents, no_size: SizeCents) -> u64 {
-    ((yes_ask as u64) << 48) | ((no_ask as u64) << 32) | ((yes_size as u64) << 16) | (no_size as u64)
+pub fn pack_orderbook(
+    yes_ask: PriceCents,
+    no_ask: PriceCents,
+    yes_size: SizeCents,
+    no_size: SizeCents,
+) -> u64 {
+    ((yes_ask as u64) << 48)
+        | ((no_ask as u64) << 32)
+        | ((yes_size as u64) << 16)
+        | (no_size as u64)
 }
 
 /// Unpack a u64 orderbook representation back into its component values
@@ -297,14 +323,32 @@ impl AtomicOrderbook {
 
     /// Store new ask/size state (buy prices)
     #[inline(always)]
-    pub fn store(&self, yes_ask: PriceCents, no_ask: PriceCents, yes_size: SizeCents, no_size: SizeCents) {
-        self.packed.store(pack_orderbook(yes_ask, no_ask, yes_size, no_size), Ordering::Release);
+    pub fn store(
+        &self,
+        yes_ask: PriceCents,
+        no_ask: PriceCents,
+        yes_size: SizeCents,
+        no_size: SizeCents,
+    ) {
+        self.packed.store(
+            pack_orderbook(yes_ask, no_ask, yes_size, no_size),
+            Ordering::Release,
+        );
     }
 
     /// Store new best bids (sell prices) and sizes
     #[inline(always)]
-    pub fn store_bids(&self, yes_bid: PriceCents, no_bid: PriceCents, yes_bid_size: SizeCents, no_bid_size: SizeCents) {
-        self.bids.store(pack_bids(yes_bid, no_bid, yes_bid_size, no_bid_size), Ordering::Release);
+    pub fn store_bids(
+        &self,
+        yes_bid: PriceCents,
+        no_bid: PriceCents,
+        yes_bid_size: SizeCents,
+        no_bid_size: SizeCents,
+    ) {
+        self.bids.store(
+            pack_bids(yes_bid, no_bid, yes_bid_size, no_bid_size),
+            Ordering::Release,
+        );
     }
 
     /// Update YES side only
@@ -314,7 +358,12 @@ impl AtomicOrderbook {
         loop {
             let (_, no_ask, _, no_size) = unpack_orderbook(current);
             let new = pack_orderbook(yes_ask, no_ask, yes_size, no_size);
-            match self.packed.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {
+            match self.packed.compare_exchange_weak(
+                current,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => break,
                 Err(c) => current = c,
             }
@@ -328,7 +377,12 @@ impl AtomicOrderbook {
         loop {
             let (yes_ask, _, yes_size, _) = unpack_orderbook(current);
             let new = pack_orderbook(yes_ask, no_ask, yes_size, no_size);
-            match self.packed.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {
+            match self.packed.compare_exchange_weak(
+                current,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => break,
                 Err(c) => current = c,
             }
@@ -342,7 +396,10 @@ impl AtomicOrderbook {
         loop {
             let (_, no_bid, _, no_bid_size) = unpack_bids(current);
             let new = pack_bids(yes_bid, no_bid, yes_bid_size, no_bid_size);
-            match self.bids.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {
+            match self
+                .bids
+                .compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => break,
                 Err(c) => current = c,
             }
@@ -356,7 +413,10 @@ impl AtomicOrderbook {
         loop {
             let (yes_bid, _, yes_bid_size, _) = unpack_bids(current);
             let new = pack_bids(yes_bid, no_bid, yes_bid_size, no_bid_size);
-            match self.bids.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {
+            match self
+                .bids
+                .compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => break,
                 Err(c) => current = c,
             }
@@ -443,7 +503,8 @@ impl AtomicMarketState {
 
     #[inline(always)]
     pub fn mark_poly_yes_update(&self, now_ms: u64, source: u8) {
-        self.poly_yes_last_update_ms.store(now_ms, Ordering::Release);
+        self.poly_yes_last_update_ms
+            .store(now_ms, Ordering::Release);
         self.poly_yes_last_source.store(source, Ordering::Release);
     }
 
@@ -510,13 +571,21 @@ impl AtomicMarketState {
     #[inline(always)]
     pub fn poly_yes_update_age_ms(&self, now_ms: u64) -> Option<u64> {
         let last = self.poly_yes_last_update_ms.load(Ordering::Acquire);
-        if last == 0 { None } else { Some(now_ms.saturating_sub(last)) }
+        if last == 0 {
+            None
+        } else {
+            Some(now_ms.saturating_sub(last))
+        }
     }
 
     #[inline(always)]
     pub fn poly_no_update_age_ms(&self, now_ms: u64) -> Option<u64> {
         let last = self.poly_no_last_update_ms.load(Ordering::Acquire);
-        if last == 0 { None } else { Some(now_ms.saturating_sub(last)) }
+        if last == 0 {
+            None
+        } else {
+            Some(now_ms.saturating_sub(last))
+        }
     }
 
     #[inline(always)]
@@ -540,10 +609,7 @@ impl AtomicMarketState {
             return 0;
         }
 
-        let poly_fee_bps = self
-            .pair()
-            .map(|p| poly_fee_bps_for_pair(&p))
-            .unwrap_or(0);
+        let poly_fee_bps = self.pair().map(|p| poly_fee_bps_for_pair(&p)).unwrap_or(0);
         let p_yes_fee = poly_fee_cents(p_yes, poly_fee_bps);
         let p_no_fee = poly_fee_cents(p_no, poly_fee_bps);
 
@@ -555,17 +621,28 @@ impl AtomicMarketState {
             (k_yes + k_yes_fee + p_no + p_no_fee) as i16,
             (p_yes + p_yes_fee + p_no + p_no_fee) as i16,
             (k_yes + k_yes_fee + k_no + k_no_fee) as i16,
-            i16::MAX, i16::MAX, i16::MAX, i16::MAX,
+            i16::MAX,
+            i16::MAX,
+            i16::MAX,
+            i16::MAX,
         ]);
 
         let cmp = costs.cmp_lt(i16x8::splat(threshold_cents as i16));
         let arr = cmp.to_array();
 
         let mut mask = 0u8;
-        if arr[0] != 0 { mask |= 1; }
-        if arr[1] != 0 { mask |= 2; }
-        if arr[2] != 0 { mask |= 4; }
-        if arr[3] != 0 { mask |= 8; }
+        if arr[0] != 0 {
+            mask |= 1;
+        }
+        if arr[1] != 0 {
+            mask |= 2;
+        }
+        if arr[2] != 0 {
+            mask |= 4;
+        }
+        if arr[3] != 0 {
+            mask |= 8;
+        }
         mask
     }
 }
@@ -649,9 +726,7 @@ pub fn parse_price(s: &str) -> PriceCents {
         }
     }
     // Fallback to standard parse
-    s.parse::<f64>()
-        .map(|p| price_to_cents(p))
-        .unwrap_or(0)
+    s.parse::<f64>().map(|p| price_to_cents(p)).unwrap_or(0)
 }
 
 /// Arbitrage opportunity type, determining the execution strategy
@@ -707,7 +782,9 @@ impl FastExecutionRequest {
             // Poly-only: fees on both legs
             ArbType::PolyOnly => poly_yes_fee + poly_no_fee,
             // Kalshi-only: fees on both sides
-            ArbType::KalshiOnly => kalshi_fee_cents(self.yes_price) + kalshi_fee_cents(self.no_price),
+            ArbType::KalshiOnly => {
+                kalshi_fee_cents(self.yes_price) + kalshi_fee_cents(self.no_price)
+            }
         }
     }
 }
@@ -735,9 +812,8 @@ pub struct GlobalState {
 impl GlobalState {
     pub fn new() -> Self {
         // Allocate market slots
-        let markets: Vec<AtomicMarketState> = (0..MAX_MARKETS)
-            .map(|_| AtomicMarketState::new())
-            .collect();
+        let markets: Vec<AtomicMarketState> =
+            (0..MAX_MARKETS).map(|_| AtomicMarketState::new()).collect();
 
         Self {
             markets,
@@ -745,7 +821,9 @@ impl GlobalState {
             kalshi_to_id: RwLock::new(FxHashMap::default()),
             poly_yes_to_id: RwLock::new(FxHashMap::default()),
             poly_no_to_id: RwLock::new(FxHashMap::default()),
-            coin_routers: (0..MAX_COIN_ROUTERS).map(|_| Arc::new(BtcRouter::new())).collect(),
+            coin_routers: (0..MAX_COIN_ROUTERS)
+                .map(|_| Arc::new(BtcRouter::new()))
+                .collect(),
         }
     }
 
@@ -810,7 +888,6 @@ impl GlobalState {
         }
         None
     }
-
 
     /// Get market by ID
     #[inline(always)]
@@ -892,18 +969,25 @@ mod tests {
     fn test_pack_unpack_roundtrip() {
         // Test various values pack and unpack correctly
         let test_cases = vec![
-            (50, 50, 1000, 1000),  // Common mid-price
-            (1, 99, 100, 100),      // Edge prices
-            (99, 1, 65535, 65535),  // Max sizes
-            (0, 0, 0, 0),           // All zeros
-            (NO_PRICE, NO_PRICE, 0, 0),  // No prices
+            (50, 50, 1000, 1000),       // Common mid-price
+            (1, 99, 100, 100),          // Edge prices
+            (99, 1, 65535, 65535),      // Max sizes
+            (0, 0, 0, 0),               // All zeros
+            (NO_PRICE, NO_PRICE, 0, 0), // No prices
         ];
 
         for (yes_ask, no_ask, yes_size, no_size) in test_cases {
             let packed = pack_orderbook(yes_ask, no_ask, yes_size, no_size);
             let (y, n, ys, ns) = unpack_orderbook(packed);
-            assert_eq!((y, n, ys, ns), (yes_ask, no_ask, yes_size, no_size),
-                "Roundtrip failed for ({}, {}, {}, {})", yes_ask, no_ask, yes_size, no_size);
+            assert_eq!(
+                (y, n, ys, ns),
+                (yes_ask, no_ask, yes_size, no_size),
+                "Roundtrip failed for ({}, {}, {}, {})",
+                yes_ask,
+                no_ask,
+                yes_size,
+                no_size
+            );
         }
     }
 
@@ -912,9 +996,21 @@ mod tests {
         // Verify the exact bit layout: [yes_ask:16][no_ask:16][yes_size:16][no_size:16]
         let packed = pack_orderbook(0xABCD, 0x1234, 0x5678, 0x9ABC);
 
-        assert_eq!((packed >> 48) & 0xFFFF, 0xABCD, "yes_ask should be in bits 48-63");
-        assert_eq!((packed >> 32) & 0xFFFF, 0x1234, "no_ask should be in bits 32-47");
-        assert_eq!((packed >> 16) & 0xFFFF, 0x5678, "yes_size should be in bits 16-31");
+        assert_eq!(
+            (packed >> 48) & 0xFFFF,
+            0xABCD,
+            "yes_ask should be in bits 48-63"
+        );
+        assert_eq!(
+            (packed >> 32) & 0xFFFF,
+            0x1234,
+            "no_ask should be in bits 32-47"
+        );
+        assert_eq!(
+            (packed >> 16) & 0xFFFF,
+            0x5678,
+            "yes_size should be in bits 16-31"
+        );
         assert_eq!(packed & 0xFFFF, 0x9ABC, "no_size should be in bits 0-15");
     }
 
@@ -976,18 +1072,20 @@ mod tests {
         let book = Arc::new(AtomicOrderbook::new());
         book.store(50, 50, 1000, 1000);
 
-        let handles: Vec<_> = (0..4).map(|i| {
-            let book = book.clone();
-            thread::spawn(move || {
-                for _ in 0..1000 {
-                    if i % 2 == 0 {
-                        book.update_yes(45 + (i as u16), 500);
-                    } else {
-                        book.update_no(55 + (i as u16), 500);
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let book = book.clone();
+                thread::spawn(move || {
+                    for _ in 0..1000 {
+                        if i % 2 == 0 {
+                            book.update_yes(45 + (i as u16), 500);
+                        } else {
+                            book.update_no(55 + (i as u16), 500);
+                        }
                     }
-                }
+                })
             })
-        }).collect();
+            .collect();
 
         for h in handles {
             h.join().unwrap();
@@ -1046,7 +1144,10 @@ mod tests {
             // Allow 1 cent difference due to rounding differences
             assert!(
                 (int_fee as i16 - float_fee as i16).abs() <= 1,
-                "Fee mismatch at {}¢: int={}, float={}", price_cents, int_fee, float_fee
+                "Fee mismatch at {}¢: int={}, float={}",
+                price_cents,
+                int_fee,
+                float_fee
             );
         }
     }
@@ -1061,9 +1162,9 @@ mod tests {
         assert_eq!(price_to_cents(0.01), 1);
         assert_eq!(price_to_cents(0.99), 99);
         assert_eq!(price_to_cents(0.0), 0);
-        assert_eq!(price_to_cents(1.0), 99);  // Clamped to 99
-        assert_eq!(price_to_cents(0.505), 51);  // Rounded
-        assert_eq!(price_to_cents(0.504), 50);  // Rounded
+        assert_eq!(price_to_cents(1.0), 99); // Clamped to 99
+        assert_eq!(price_to_cents(0.505), 51); // Rounded
+        assert_eq!(price_to_cents(0.504), 50); // Rounded
     }
 
     #[test]
@@ -1118,7 +1219,10 @@ mod tests {
         // threshold_cents is in cents, so 100 = $1.00
         let mask = state.check_arbs(100);
 
-        assert!(mask & 1 != 0, "Should detect Poly YES + Kalshi NO arb (bit 0)");
+        assert!(
+            mask & 1 != 0,
+            "Should detect Poly YES + Kalshi NO arb (bit 0)"
+        );
     }
 
     #[test]
@@ -1130,7 +1234,10 @@ mod tests {
 
         let mask = state.check_arbs(100);
 
-        assert!(mask & 2 != 0, "Should detect Kalshi YES + Poly NO arb (bit 1)");
+        assert!(
+            mask & 2 != 0,
+            "Should detect Kalshi YES + Poly NO arb (bit 1)"
+        );
     }
 
     #[test]
@@ -1226,6 +1333,9 @@ mod tests {
             poly_fee_bps: 0,
             line_value: None,
             team_suffix: None,
+            kalshi_strike: None,
+            poly_strike: None,
+            poly_strike_self_referential: false,
         }
     }
 
@@ -1248,9 +1358,21 @@ mod tests {
         let poly_yes_hash = fxhash_str(&poly_yes);
         let poly_no_hash = fxhash_str(&poly_no);
 
-        assert!(state.kalshi_to_id.read().unwrap().contains_key(&kalshi_hash));
-        assert!(state.poly_yes_to_id.read().unwrap().contains_key(&poly_yes_hash));
-        assert!(state.poly_no_to_id.read().unwrap().contains_key(&poly_no_hash));
+        assert!(state
+            .kalshi_to_id
+            .read()
+            .unwrap()
+            .contains_key(&kalshi_hash));
+        assert!(state
+            .poly_yes_to_id
+            .read()
+            .unwrap()
+            .contains_key(&poly_yes_hash));
+        assert!(state
+            .poly_no_to_id
+            .read()
+            .unwrap()
+            .contains_key(&poly_no_hash));
     }
 
     #[test]
@@ -1267,7 +1389,10 @@ mod tests {
         assert!(market.pair().is_some());
 
         // Test id lookup
-        assert_eq!(state.id_by_kalshi_hash(fxhash_str(&kalshi_ticker)), Some(id));
+        assert_eq!(
+            state.id_by_kalshi_hash(fxhash_str(&kalshi_ticker)),
+            Some(id)
+        );
     }
 
     #[test]
@@ -1395,7 +1520,10 @@ mod tests {
         };
 
         assert_eq!(req.profit_cents(), 12);
-        assert_eq!(req.estimated_fee_cents(), kalshi_fee_cents(40) + kalshi_fee_cents(44));
+        assert_eq!(
+            req.estimated_fee_cents(),
+            kalshi_fee_cents(40) + kalshi_fee_cents(44)
+        );
     }
 
     #[test]
@@ -1472,7 +1600,10 @@ mod tests {
             detected_ns: 0,
             detected_at_ms: 0,
         };
-        assert_eq!(req4.estimated_fee_cents(), kalshi_fee_cents(40) + kalshi_fee_cents(50));
+        assert_eq!(
+            req4.estimated_fee_cents(),
+            kalshi_fee_cents(40) + kalshi_fee_cents(50)
+        );
     }
 
     // =========================================================================
@@ -1516,6 +1647,9 @@ mod tests {
             poly_fee_bps: 0,
             line_value: None,
             team_suffix: Some("CFC".into()),
+            kalshi_strike: None,
+            poly_strike: None,
+            poly_strike_self_referential: false,
         };
 
         let poly_yes_token = pair.poly_yes_token.clone();
@@ -1572,24 +1706,30 @@ mod tests {
         market.kalshi.store(50, 50, 1000, 1000);
         market.poly.store(50, 50, 1000, 1000);
 
-        let handles: Vec<_> = (0..4).map(|i| {
-            let state = state.clone();
-            thread::spawn(move || {
-                for j in 0..1000 {
-                    let market = &state.markets[0];
-                    if i % 2 == 0 {
-                        // Simulate Kalshi updates
-                        market.kalshi.update_yes(40 + ((j % 10) as u16), 500 + j as u16);
-                    } else {
-                        // Simulate Poly updates
-                        market.poly.update_no(50 + ((j % 10) as u16), 600 + j as u16);
-                    }
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let state = state.clone();
+                thread::spawn(move || {
+                    for j in 0..1000 {
+                        let market = &state.markets[0];
+                        if i % 2 == 0 {
+                            // Simulate Kalshi updates
+                            market
+                                .kalshi
+                                .update_yes(40 + ((j % 10) as u16), 500 + j as u16);
+                        } else {
+                            // Simulate Poly updates
+                            market
+                                .poly
+                                .update_no(50 + ((j % 10) as u16), 600 + j as u16);
+                        }
 
-                    // Check arbs (should never panic) - threshold = 100 cents
-                    let _ = market.check_arbs(100);
-                }
+                        // Check arbs (should never panic) - threshold = 100 cents
+                        let _ = market.check_arbs(100);
+                    }
+                })
             })
-        }).collect();
+            .collect();
 
         for h in handles {
             h.join().unwrap();

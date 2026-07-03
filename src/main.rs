@@ -29,7 +29,9 @@
 mod cache;
 mod circuit_breaker;
 mod config;
+mod crypto_safety;
 mod discovery;
+mod event_log;
 mod execution;
 mod kalshi;
 mod maker;
@@ -107,7 +109,11 @@ fn assign_coin_slots(
         }
         let router_slot = assigned.len();
         if router_slot >= s.coin_routers.len() {
-            warn!("[COIN] No router slot left for {} (max {})", coin.league, s.coin_routers.len());
+            warn!(
+                "[COIN] No router slot left for {} (max {})",
+                coin.league,
+                s.coin_routers.len()
+            );
             break;
         }
         // Was this coin already discovered (a real pair added to a slot)?
@@ -142,7 +148,10 @@ fn assign_coin_slots(
                     id
                 }
                 None => {
-                    warn!("[COIN] MAX_MARKETS reached; cannot reserve slot for {}", coin.league);
+                    warn!(
+                        "[COIN] MAX_MARKETS reached; cannot reserve slot for {}",
+                        coin.league
+                    );
                     break;
                 }
             },
@@ -171,9 +180,10 @@ async fn run_coin_hot_swap(
     // booted already holding its current pair.
     {
         let cur = discovery::current_coin_window(coin);
-        let needs = state.markets[market_id as usize]
-            .pair()
-            .map_or(true, |p| !p.kalshi_market_ticker.eq_ignore_ascii_case(&cur.kalshi_ticker));
+        let needs = state.markets[market_id as usize].pair().map_or(true, |p| {
+            !p.kalshi_market_ticker
+                .eq_ignore_ascii_case(&cur.kalshi_ticker)
+        });
         if needs {
             for _ in 0..30 {
                 if discovery::current_coin_window(coin).start_ts != cur.start_ts {
@@ -557,7 +567,11 @@ async fn main() -> Result<()> {
     if std::env::var("CHECK_BALANCE").ok().as_deref() == Some("1") {
         println!("=== CHECK_BALANCE ===");
         match poly_async.get_collateral_balance_cents().await {
-            Ok(c) => println!("POLY_FREE_COLLATERAL_CENTS={} (${:.2})", c, c as f64 / 100.0),
+            Ok(c) => println!(
+                "POLY_FREE_COLLATERAL_CENTS={} (${:.2})",
+                c,
+                c as f64 / 100.0
+            ),
             Err(e) => println!("POLY_BALANCE_ERR={}", e),
         }
         match kalshi_api.get_balance_cents().await {
@@ -768,7 +782,12 @@ async fn main() -> Result<()> {
         let coin_state = state.clone();
         let coin_poly = poly_async.clone();
         let coin_reload = ws_reload_version.clone();
-        info!("[{}] 15m hot swap active (market_id={}, slot={})", coin.league.to_uppercase(), market_id, router_slot);
+        info!(
+            "[{}] 15m hot swap active (market_id={}, slot={})",
+            coin.league.to_uppercase(),
+            market_id,
+            router_slot
+        );
         tokio::spawn(async move {
             run_coin_hot_swap(
                 coin_state,
@@ -1084,10 +1103,10 @@ async fn main() -> Result<()> {
     // System health monitoring and arbitrage diagnostics
     let heartbeat_enabled = std::env::var("ENABLE_HEARTBEAT")
         .map(|v| v == "1" || v == "true")
-        .unwrap_or(true);
+        .unwrap_or(false);
     let best_opp_enabled = std::env::var("ENABLE_BEST_OPP_LOG")
         .map(|v| v == "1" || v == "true")
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     // Heartbeat task - shows system health stats
     let heartbeat_handle = if heartbeat_enabled || best_opp_enabled {
