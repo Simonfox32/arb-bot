@@ -620,8 +620,12 @@ impl KalshiApiClient {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
-            // Kalshi signature uses FULL path including /trade-api/v2 prefix
-            let full_path = format!("/trade-api/v2{}", path);
+            // Kalshi signature: /trade-api/v2 prefix included, query string
+            // EXCLUDED. Private endpoints actually validate this (401
+            // INCORRECT_API_KEY_SIGNATURE); public ones never did, which hid
+            // the bug until the first authenticated query-string call.
+            let sign_path = path.split('?').next().unwrap_or(path);
+            let full_path = format!("/trade-api/v2{}", sign_path);
             let signature = self
                 .config
                 .sign(&format!("{}GET{}", timestamp_ms, full_path))?;
@@ -780,7 +784,9 @@ impl KalshiApiClient {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let full_path = format!("/trade-api/v2{}", path);
+        // Query string excluded from the signed message (see get()).
+        let sign_path = path.split('?').next().unwrap_or(path);
+        let full_path = format!("/trade-api/v2{}", sign_path);
         let signature = self
             .config
             .sign(&format!("{}DELETE{}", timestamp_ms, full_path))?;
