@@ -739,6 +739,39 @@ impl KalshiApiClient {
         Ok(resp.orders)
     }
 
+    /// Current market positions as (ticker, signed contracts). Ground truth
+    /// for the advisory reconcile loop — never trust engine state over this.
+    pub async fn get_market_positions(&self) -> Result<Vec<(String, i64)>> {
+        #[derive(Deserialize)]
+        struct MarketPos {
+            ticker: String,
+            #[serde(default)]
+            position: Option<i64>,
+            #[serde(default)]
+            position_fp: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct PositionsResponse {
+            #[serde(default)]
+            market_positions: Vec<MarketPos>,
+        }
+        let resp: PositionsResponse = self.get("/portfolio/positions").await?;
+        Ok(resp
+            .market_positions
+            .into_iter()
+            .map(|p| {
+                let pos = p.position.or_else(|| {
+                    p.position_fp
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .map(|f| f.round() as i64)
+                });
+                (p.ticker, pos.unwrap_or(0))
+            })
+            .filter(|(_, pos)| *pos != 0)
+            .collect())
+    }
+
     /// Create an IOC buy order (convenience method)
     pub async fn buy_ioc(
         &self,
@@ -1031,6 +1064,7 @@ pub struct KalshiWsMsgBody {
     // Fill-channel fields (msg_type == "fill"). Both integer and fixed-point
     // shapes accepted — Kalshi migrated REST orders and orderbooks to
     // fixed-point strings, so assume fills can arrive either way.
+    pub trade_id: Option<String>,
     pub order_id: Option<String>,
     pub action: Option<String>,
     pub count: Option<i64>,
@@ -1103,6 +1137,12 @@ pub struct KalshiOrderFillState {
 /// slower fallback/reconciliation path, never the only path.
 pub struct KalshiFillTracker {
     fills: tokio::sync::RwLock<std::collections::HashMap<String, KalshiOrderFillState>>,
+    /// Trade ids already applied. A WS reconnect may replay fill events;
+    /// double-counting would make the maker hedge MORE than it owns
+    /// (reverse exposure), so dedup here is a safety property, not an
+    /// optimization. Cleared wholesale at a size cap — dedup only matters
+    /// within a reconnect window.
+    seen_trades: tokio::sync::RwLock<std::collections::HashSet<String>>,
     notify: tokio::sync::Notify,
     fill_events: std::sync::atomic::AtomicU64,
 }
@@ -1111,6 +1151,7 @@ impl KalshiFillTracker {
     pub fn new() -> Self {
         Self {
             fills: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            seen_trades: tokio::sync::RwLock::new(std::collections::HashSet::new()),
             notify: tokio::sync::Notify::new(),
             fill_events: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1121,9 +1162,24 @@ impl KalshiFillTracker {
         self.fill_events.load(Ordering::Relaxed)
     }
 
-    pub async fn record_fill(&self, order_id: &str, contracts: i64, price_cents: i64) {
+    pub async fn record_fill(
+        &self,
+        order_id: &str,
+        contracts: i64,
+        price_cents: i64,
+        trade_id: Option<&str>,
+    ) {
         if contracts <= 0 {
             return;
+        }
+        if let Some(tid) = trade_id {
+            let mut seen = self.seen_trades.write().await;
+            if seen.len() > 20_000 {
+                seen.clear();
+            }
+            if !seen.insert(tid.to_string()) {
+                return; // replayed fill event — already counted
+            }
         }
         {
             let mut map = self.fills.write().await;
@@ -1370,7 +1426,14 @@ pub async fn run_ws(
                                                 order_id, contracts, price,
                                                 body.market_ticker, body.is_taker
                                             );
-                                            tracker.record_fill(order_id, contracts, price).await;
+                                            tracker
+                                                .record_fill(
+                                                    order_id,
+                                                    contracts,
+                                                    price,
+                                                    body.trade_id.as_deref(),
+                                                )
+                                                .await;
                                         }
                                     }
                                     continue;
@@ -2121,13 +2184,18 @@ mod order_request_tests {
             t2.wait_for_fill("ord-1", 0, Duration::from_secs(2)).await
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
-        tracker.record_fill("ord-1", 2, 37).await;
+        tracker.record_fill("ord-1", 2, 37, Some("t-1")).await;
         let state = waiter.await.unwrap().expect("waiter must see the fill");
         assert_eq!(state.filled, 2);
         assert_eq!(state.cost_cents, 74);
 
+        // Replayed event (same trade_id, e.g. WS reconnect) must NOT double-count:
+        // overcounting would make the maker hedge contracts it does not own.
+        tracker.record_fill("ord-1", 2, 37, Some("t-1")).await;
+        assert_eq!(tracker.snapshot("ord-1").await.unwrap().filled, 2);
+
         // Cumulative: second partial adds up.
-        tracker.record_fill("ord-1", 1, 38).await;
+        tracker.record_fill("ord-1", 1, 38, Some("t-2")).await;
         let s = tracker.snapshot("ord-1").await.unwrap();
         assert_eq!(s.filled, 3);
         assert_eq!(s.cost_cents, 74 + 38);

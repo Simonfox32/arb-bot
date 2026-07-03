@@ -137,9 +137,20 @@ impl MarketPosition {
     }
 }
 
+/// Async hook run before a trip exits the process. Registered by the maker
+/// engine to cancel resting orders — a trip mid-lifecycle must not leave live
+/// rests on the book after the bot dies (server-side TTLs are the backstop,
+/// but 30s of orphaned rest during exactly a loss event is 30s too many).
+pub type PreExitHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Circuit breaker state
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
+
+    /// Optional pre-exit cleanup (see PreExitHook).
+    pre_exit: std::sync::OnceLock<PreExitHook>,
 
     /// Whether trading is currently halted
     halted: AtomicBool,
@@ -181,6 +192,7 @@ impl CircuitBreaker {
 
         Self {
             config,
+            pre_exit: std::sync::OnceLock::new(),
             halted: AtomicBool::new(false),
             tripped_at: RwLock::new(None),
             trip_reason: RwLock::new(None),
@@ -301,8 +313,23 @@ impl CircuitBreaker {
         *self.tripped_at.write().await = Some(Instant::now());
         *self.trip_reason.write().await = Some(reason);
 
+        // Best-effort cleanup with a hard ceiling: exit must never hang on it.
+        // Registered by the maker engine to cancel resting orders — a trip
+        // mid-lifecycle must not leave live rests on the book after the bot
+        // dies (server-side TTLs are the backstop, but 30s of orphaned rest
+        // during exactly a loss event is 30s too many).
+        if let Some(hook) = self.pre_exit.get() {
+            error!("[CB] Running pre-exit cleanup (canceling resting orders)...");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hook()).await;
+        }
+
         // Exit the process immediately
         std::process::exit(1);
+    }
+
+    /// Register the pre-exit cleanup hook (first registration wins).
+    pub fn set_pre_exit_hook(&self, hook: PreExitHook) {
+        let _ = self.pre_exit.set(hook);
     }
 }
 

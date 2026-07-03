@@ -451,6 +451,11 @@ pub struct MakerEngine {
     exposure: tokio::sync::Mutex<MakerExposure>,
     unhedged_by_market: tokio::sync::Mutex<std::collections::HashMap<u16, i64>>,
     active_markets: tokio::sync::Mutex<HashSet<u16>>,
+    /// Live resting order ids (market_id → order_id) for emergency cancel.
+    open_orders: tokio::sync::Mutex<std::collections::HashMap<u16, String>>,
+    /// Recent Kalshi fills by ticker (qty, ts_ms) — feeds the ADVISORY
+    /// reconcile loop. Retained ~30min (positions persist until settlement).
+    recent_fills: tokio::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>,
     resolved_trades: AtomicU64,
     /// Stop placing new rests after this many resolved trades (0 = unlimited).
     /// The ping-run knob: resolution-triggered, NEVER fill-triggered (0g).
@@ -484,6 +489,8 @@ impl MakerEngine {
             exposure: tokio::sync::Mutex::new(MakerExposure::default()),
             unhedged_by_market: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             active_markets: tokio::sync::Mutex::new(HashSet::new()),
+            open_orders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            recent_fills: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             resolved_trades: AtomicU64::new(0),
             halt_after_trades,
             dry_run,
@@ -623,9 +630,17 @@ impl MakerEngine {
                 lc.on_order_closed();
             }
         }
+        if lc.phase == Phase::Active {
+            self.open_orders
+                .lock()
+                .await
+                .insert(req.market_id, order_id.clone());
+        }
 
         let mut hedge_failures = 0u32;
         let mut unwind_failures = 0u32;
+        let mut last_rest_poll_ms = now;
+        let mut last_recorded_fills = 0i64;
         // Hard wall: TTL + generous grace. The server-side expiration_ts is the
         // real guarantee; this bounds OUR loop if reconciliation keeps erroring.
         let deadline_ms = placed_at_ms + (self.cfg.ttl_secs as u64 + 120) * 1000;
@@ -675,7 +690,31 @@ impl MakerEngine {
                 }
             }
 
-            // 3) TTL passed → reconcile final state via REST.
+            // 3) REST fill poll while resting (~750ms). The WS fill channel is
+            //    the fast path but its live message format is unproven — REST
+            //    heals dropped/misparsed events within a poll interval instead
+            //    of leaving fills undiscovered until TTL. Conservative interval:
+            //    polls share the 20 req/s budget with cancels and hedges, and a
+            //    429 backoff storm would stall those too.
+            if lc.phase == Phase::Active
+                && now_ms.saturating_sub(last_rest_poll_ms) >= 750
+            {
+                last_rest_poll_ms = now_ms;
+                if let Ok(cur) = self.kalshi.get_order(&order_id).await {
+                    let new = lc.on_fill_total(cur.order.filled_count(), now_ms);
+                    if new > 0 {
+                        info!(
+                            "[MAKER] fill +{} ({}/{}) {} via REST poll (WS missed it)",
+                            new, lc.filled, lc.qty, req.kalshi_ticker
+                        );
+                    }
+                    if cur.order.status != "resting" && cur.order.status != "pending" {
+                        lc.on_order_closed();
+                    }
+                }
+            }
+
+            // 3b) TTL passed → final reconcile via REST.
             if lc.phase == Phase::Active
                 && now_ms > placed_at_ms + (self.cfg.ttl_secs as u64 + 2) * 1000
             {
@@ -685,6 +724,16 @@ impl MakerEngine {
                         lc.on_order_closed();
                     }
                 }
+            }
+
+            // Feed the advisory reconcile map with any newly-seen fills.
+            if lc.filled > last_recorded_fills {
+                let delta = lc.filled - last_recorded_fills;
+                last_recorded_fills = lc.filled;
+                let mut recent = self.recent_fills.lock().await;
+                let entry = recent.entry(req.kalshi_ticker.clone()).or_insert((0, now_ms));
+                entry.0 += delta;
+                entry.1 = now_ms;
             }
 
             // 4) Hedge / unwind pending fills.
@@ -753,8 +802,84 @@ impl MakerEngine {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
+        self.open_orders.lock().await.remove(&req.market_id);
         self.fills.forget(&order_id).await;
         self.finish(&req, &lc, placed_at_ms).await;
+    }
+
+    /// Circuit-breaker pre-exit hook body: cancel every live rest, best effort.
+    /// Filled-unhedged exposure cannot be fixed here (the process is dying) —
+    /// alert loudly so a human checks the account.
+    pub async fn emergency_cancel_all(&self) {
+        let orders: Vec<(u16, String)> = self
+            .open_orders
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let unhedged: i64 = self.unhedged_by_market.lock().await.values().sum();
+        error!(
+            "[MAKER] EMERGENCY: canceling {} resting order(s), unhedged={} contracts",
+            orders.len(),
+            unhedged
+        );
+        for (_, order_id) in &orders {
+            match self.kalshi.cancel_order(order_id).await {
+                Ok(resp) => error!(
+                    "[MAKER] emergency-canceled {} (filled={})",
+                    order_id,
+                    resp.order.filled_count()
+                ),
+                Err(e) => error!("[MAKER] emergency cancel {} FAILED: {}", order_id, e),
+            }
+        }
+        if !orders.is_empty() || unhedged > 0 {
+            discord_alert_maker(&format!(
+                "BREAKER TRIP mid-maker: canceled {} rests, {} contracts unhedged — CHECK ACCOUNT",
+                orders.len(),
+                unhedged
+            ))
+            .await;
+        }
+    }
+
+    /// ADVISORY reconcile loop: venue positions vs recent engine fills. Alerts
+    /// only — an auto-flattener with a modeling bug is worse than none. The
+    /// bot legitimately holds positions between hedge and window settlement,
+    /// so tolerance = recent recorded fills per ticker (retained 30min).
+    pub async fn run_reconcile_loop(self: Arc<Self>) {
+        let interval = std::time::Duration::from_secs(self.cfg.reconcile_secs);
+        loop {
+            tokio::time::sleep(interval).await;
+            let now_ms = crate::types::unix_time_ms();
+            {
+                let mut recent = self.recent_fills.lock().await;
+                recent.retain(|_, (_, ts)| now_ms.saturating_sub(*ts) < 30 * 60 * 1000);
+            }
+            let positions = match self.kalshi.get_market_positions().await {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("[MAKER][RECONCILE] positions fetch failed: {}", e);
+                    continue;
+                }
+            };
+            let recent = self.recent_fills.lock().await;
+            for (ticker, pos) in &positions {
+                let known = recent.get(ticker).map(|(q, _)| *q).unwrap_or(0);
+                if pos.abs() > known {
+                    error!(
+                        "[MAKER][RECONCILE] ⚠️ venue position {}x {} exceeds recent recorded fills ({}) — investigate",
+                        pos, ticker, known
+                    );
+                    discord_alert_maker(&format!(
+                        "RECONCILE: unexpected position {}x {} (recorded {}) — check account",
+                        pos, ticker, known
+                    ))
+                    .await;
+                }
+            }
+        }
     }
 
     /// Bounded unwind: IOC sell-back at a loss-capped price. Failures return

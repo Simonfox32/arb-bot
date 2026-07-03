@@ -658,10 +658,16 @@ async fn main() -> Result<()> {
         // spamming execution requests while you're test-trading.
         let (dummy_tx, _dummy_rx) = create_execution_channel();
 
+        // Fill tracker active in test mode: a taker IOC fill also emits on the
+        // authenticated fill channel, so a cheap test trade verifies the
+        // channel's live message format and latency without resting anything.
+        let test_fill_tracker = Some(Arc::new(kalshi::KalshiFillTracker::new()));
+
         // Start WS feeds (needed to populate orderbooks so we can choose a sane limit price)
         let kalshi_ws_config = KalshiConfig::from_env()?;
         let kalshi_state = state.clone();
         let kalshi_tx = dummy_tx.clone();
+        let kalshi_test_tracker = test_fill_tracker.clone();
         tokio::spawn(async move {
             let mut backoff = ws_initial_backoff_secs();
             loop {
@@ -672,7 +678,7 @@ async fn main() -> Result<()> {
                     kalshi_tx.clone(),
                     0,
                     None,
-                    None,
+                    kalshi_test_tracker.clone(),
                     None,
                 )
                 .await;
@@ -729,6 +735,7 @@ async fn main() -> Result<()> {
             &kalshi_side,
             contracts,
             wait_secs,
+            test_fill_tracker,
         )
         .await?;
 
@@ -823,6 +830,14 @@ async fn main() -> Result<()> {
         );
         if engine.live() {
             engine.startup_reconcile().await;
+            // Breaker trips exit the process; make them cancel live rests first.
+            let hook_engine = engine.clone();
+            circuit_breaker.set_pre_exit_hook(std::sync::Arc::new(move || {
+                let e = hook_engine.clone();
+                Box::pin(async move { e.emergency_cancel_all().await })
+            }));
+            // Advisory position reconciliation (alerts only, never auto-acts).
+            tokio::spawn(engine.clone().run_reconcile_loop());
         }
         Some(engine)
     } else {
@@ -1300,6 +1315,7 @@ async fn run_test_trade(
     kalshi_side: &str,
     contracts: i64,
     wait_secs: u64,
+    fill_tracker: Option<Arc<kalshi::KalshiFillTracker>>,
 ) -> Result<()> {
     use tokio::time::{Duration, Instant};
 
@@ -1407,6 +1423,42 @@ async fn run_test_trade(
         k_resp.order.status,
         k_resp.order.filled_count()
     );
+
+    // === FILL-CHANNEL VERIFICATION ===
+    // A taker fill also emits on the authenticated fill WS channel. Compare
+    // what the channel reports (and how fast) against the REST response —
+    // this is the maker engine's hedge trigger, so format+latency matter.
+    if let Some(tracker) = &fill_tracker {
+        let placed_ms = crate::types::unix_time_ms();
+        let rest_filled = k_resp.order.filled_count();
+        match tracker
+            .wait_for_fill(&k_resp.order.order_id, 0, Duration::from_secs(5))
+            .await
+        {
+            Some(ws_state) => {
+                let latency_ms = ws_state.last_fill_ms.saturating_sub(placed_ms);
+                let agree = ws_state.filled == rest_filled;
+                info!(
+                    "[TEST_TRADE] ✅ FILL CHANNEL: ws_filled={} cost={}¢ latency≈{}ms after REST ack | REST filled={} | {}",
+                    ws_state.filled,
+                    ws_state.cost_cents,
+                    latency_ms,
+                    rest_filled,
+                    if agree { "WS/REST AGREE" } else { "⚠️ WS/REST DISAGREE — investigate before maker pings" }
+                );
+            }
+            None => {
+                if rest_filled > 0 {
+                    warn!(
+                        "[TEST_TRADE] ⚠️ FILL CHANNEL SILENT: REST reports {} filled but no WS fill event within 5s — maker engine would rely on REST polling (750ms). Check channel name/format before maker pings.",
+                        rest_filled
+                    );
+                } else {
+                    info!("[TEST_TRADE] No Kalshi fill (order didn't execute) — fill channel untested, retry with a marketable price");
+                }
+            }
+        }
+    }
 
     // 2) Polymarket FOK buy (exact contracts; never bump size)
     let p_fill = poly
