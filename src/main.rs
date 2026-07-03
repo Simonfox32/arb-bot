@@ -551,6 +551,22 @@ async fn main() -> Result<()> {
     // Create Kalshi API client
     let kalshi_api = Arc::new(KalshiApiClient::new(kalshi_config));
 
+    // CHECK_BALANCE=1: authoritative venue balances via the bot's own CLOB/Kalshi
+    // auth (the /balance-allowance endpoint the front-end reads), then exit. Placed
+    // before discovery/WS so it does no market work and places no orders.
+    if std::env::var("CHECK_BALANCE").ok().as_deref() == Some("1") {
+        println!("=== CHECK_BALANCE ===");
+        match poly_async.get_collateral_balance_cents().await {
+            Ok(c) => println!("POLY_FREE_COLLATERAL_CENTS={} (${:.2})", c, c as f64 / 100.0),
+            Err(e) => println!("POLY_BALANCE_ERR={}", e),
+        }
+        match kalshi_api.get_balance_cents().await {
+            Ok(c) => println!("KALSHI_FREE_BALANCE_CENTS={} (${:.2})", c, c as f64 / 100.0),
+            Err(e) => println!("KALSHI_BALANCE_ERR={}", e),
+        }
+        std::process::exit(0);
+    }
+
     // Run discovery (with caching support)
     let force_discovery = std::env::var("FORCE_DISCOVERY")
         .map(|v| v == "1" || v == "true")
