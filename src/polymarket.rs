@@ -125,6 +125,29 @@ impl GammaClient {
         Ok(None)
     }
     
+    /// Scrape Polymarket's exact window-open price for a 15m crypto up/down slug
+    /// from the public event page. Returns None for non-crypto slugs, on network
+    /// failure, or if the openPrice can't be located (caller falls back).
+    pub async fn fetch_crypto_open_price(&self, slug: &str) -> Result<Option<f64>> {
+        let (sym, start_ts) = match parse_crypto_updown_slug(slug) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let cb = crate::types::unix_time_ms();
+        let url = format!("https://polymarket.com/event/{}?cb={}", slug, cb);
+        let resp = self
+            .http
+            .get(&url)
+            .header("Cache-Control", "no-cache, no-store, max-age=0")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let html = resp.text().await?;
+        Ok(extract_crypto_open_price(&html, sym, start_ts))
+    }
+
     async fn try_lookup_slug(&self, slug: &str) -> Result<Option<PolyMarketInfo>> {
         let url = format!("{}/markets?slug={}", GAMMA_API_BASE, slug);
         
@@ -159,7 +182,12 @@ impl GammaClient {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         
-        let price_to_beat = market.price_to_beat();
+        // Gamma dropped the numeric price-to-beat from 15m crypto in 2026; recover
+        // Poly's exact window-open price by scraping the event page (crypto only).
+        let price_to_beat = match market.price_to_beat() {
+            Some(v) => Some(v),
+            None => self.fetch_crypto_open_price(slug).await.ok().flatten(),
+        };
         let strike_self_referential = market.strike_self_referential();
 
         if token_ids.len() >= 2 {
@@ -340,6 +368,56 @@ fn extract_price_to_beat(text: &str) -> Option<f64> {
         i += 1;
     }
     None
+}
+
+/// Map a 15m crypto up/down slug (`{coin}-updown-15m-{start_ts}`) to the
+/// Chainlink feed symbol Polymarket uses in the event-page queryKey and the
+/// window-open unix timestamp. Returns None for non-crypto / unknown coins.
+fn parse_crypto_updown_slug(slug: &str) -> Option<(&'static str, i64)> {
+    let marker = "-updown-15m-";
+    let idx = slug.find(marker)?;
+    let sym = match &slug[..idx] {
+        "btc" => "BTC",
+        "eth" => "ETH",
+        "sol" => "SOL",
+        "xrp" => "XRP",
+        "doge" => "DOGE",
+        _ => return None,
+    };
+    let start_ts = slug[idx + marker.len()..].parse::<i64>().ok()?;
+    Some((sym, start_ts))
+}
+
+/// Extract Polymarket's OWN window-open price (the exact "Price to Beat") from
+/// the event-page HTML. Poly dropped the numeric price-to-beat from the Gamma
+/// payload in 2026, but the event page still embeds it — escaped — inside the
+/// Next.js flight data as `\"openPrice\":<n>` in a state blob just before the
+/// window's `\"crypto-prices\",\"price\",\"<SYM>\",\"<startIso>\",\"fifteen\",\"<endIso>\"`
+/// queryKey. Verified for btc/eth/sol/xrp/doge; retained for resolved windows
+/// >=24h old (2026-07-03). This is Poly's resolution reference, not a proxy.
+fn extract_crypto_open_price(html: &str, sym: &str, start_ts: i64) -> Option<f64> {
+    use chrono::{Duration, TimeZone, Utc};
+    let start = Utc.timestamp_opt(start_ts, 0).single()?;
+    let end = start + Duration::minutes(15);
+    // queryKey as it appears escaped in the flight payload
+    let query_marker = format!(
+        "\\\"crypto-prices\\\",\\\"price\\\",\\\"{}\\\",\\\"{}\\\",\\\"fifteen\\\",\\\"{}\\\"",
+        sym,
+        start.format("%Y-%m-%dT%H:%M:%SZ"),
+        end.format("%Y-%m-%dT%H:%M:%SZ"),
+    );
+    let query_idx = html.find(&query_marker)?;
+    // the matching openPrice sits in the state blob BEFORE this queryKey
+    let open_marker = "\\\"openPrice\\\":";
+    let prefix = &html[..query_idx];
+    let mut idx = prefix.rfind(open_marker)?;
+    idx += open_marker.len();
+    let number: String = prefix[idx..]
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    number.parse::<f64>().ok()
 }
 
 /// Increment the date in a Polymarket slug by 1 day
@@ -765,4 +843,34 @@ async fn send_arb_request(
     };
 
     let _ = exec_tx.try_send(req);
+}
+
+#[cfg(test)]
+mod crypto_strike_tests {
+    use super::*;
+
+    #[test]
+    fn parse_crypto_updown_slug_maps_symbols() {
+        assert_eq!(parse_crypto_updown_slug("btc-updown-15m-1783105200"), Some(("BTC", 1783105200)));
+        assert_eq!(parse_crypto_updown_slug("doge-updown-15m-1"), Some(("DOGE", 1)));
+        assert!(parse_crypto_updown_slug("epl-che-avl-2025-12-08").is_none());
+        assert!(parse_crypto_updown_slug("ada-updown-15m-1").is_none());
+    }
+
+    #[test]
+    fn extract_crypto_open_price_from_live_fixture() {
+        // Real (trimmed) escaped bytes from a Polymarket BTC event page (2026-07-03).
+        // A decoy openPrice for the PRIOR window precedes the real one, proving we
+        // bind the openPrice that sits just before THIS window's queryKey.
+        let html = concat!(
+            r#"junk \"openPrice\":11111.0,junk \"queryKey\":[\"crypto-prices\",\"price\",\"BTC\",\"2026-07-03T18:45:00Z\",\"fifteen\",\"2026-07-03T19:00:00Z\"] junk "#,
+            r#"\"state\":{\"data\":{\"openPrice\":62147.572153196175,\"closePrice\":null},\"status\":\"success\"},\"queryKey\":[\"crypto-prices\",\"price\",\"BTC\",\"2026-07-03T19:00:00Z\",\"fifteen\",\"2026-07-03T19:15:00Z\"],\"q"#,
+        );
+        // start_ts 1783105200 => window 2026-07-03T19:00:00Z .. 19:15:00Z
+        let v = extract_crypto_open_price(html, "BTC", 1783105200).expect("should parse");
+        assert!((v - 62147.572153196175).abs() < 1e-6, "got {v}");
+        // Wrong symbol or non-present window => no false match
+        assert!(extract_crypto_open_price(html, "ETH", 1783105200).is_none());
+        assert!(extract_crypto_open_price(html, "BTC", 1783106100).is_none());
+    }
 }

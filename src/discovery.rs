@@ -43,10 +43,48 @@ const DISCOVERY_CACHE_PATH: &str = ".discovery_cache.json";
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 
 const COIN_WINDOW_SECS: i64 = 15 * 60;
-// Default strike tolerance: 1bp of the Kalshi strike (≈ the old $1-on-BTC default),
-// so it scales from BTC ($100k) down to DOGE ($0.x). BTC_STRIKE_TOLERANCE (absolute $)
-// overrides for all coins.
-const COIN_STRIKE_TOLERANCE_BPS: f64 = 0.0001;
+// Default strike tolerance is exact: even a small strike gap creates a price band
+// where buying DOWN on the lower strike and UP on the higher strike can lose both
+// legs. BTC_STRIKE_TOLERANCE can explicitly allow absolute-dollar API rounding
+// noise, but live-safe crypto pairing should normally leave it at 0.
+const COIN_STRIKE_TOLERANCE_DEFAULT: f64 = 0.0;
+
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(default)
+}
+
+fn crypto_strike_check_enabled() -> bool {
+    env_bool("BTC_STRIKE_CHECK", true)
+}
+
+fn require_crypto_strike_match() -> bool {
+    env_bool("EXEC_REQUIRE_CRYPTO_STRIKE_MATCH", true)
+}
+
+fn crypto_strike_tolerance(_kalshi_strike: Option<f64>) -> f64 {
+    std::env::var("BTC_STRIKE_TOLERANCE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(COIN_STRIKE_TOLERANCE_DEFAULT)
+        .max(0.0)
+}
+
+fn crypto_strikes_match(kalshi_strike: f64, poly_strike: f64, tolerance: f64) -> bool {
+    (kalshi_strike - poly_strike).abs() <= tolerance
+}
+
+/// Relative gap beyond which a kalshi/poly strike pair is treated as bad data
+/// (scrape/parse error or a mismatched window) rather than a real divergence.
+/// Real 15m divergences are a few bps; a >2% gap is almost certainly wrong.
+fn crypto_strike_sanity_frac() -> f64 {
+    std::env::var("EXEC_CRYPTO_STRIKE_SANITY_FRAC")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.02)
+}
 
 /// 15-minute up/down crypto markets that hot-swap each window.
 /// Poly slug prefix == league code (`{league}-updown-15m-{start_ts}`), verified live
@@ -456,7 +494,11 @@ impl DiscoveryClient {
         let window = current_coin_window(coin);
 
         if let Some(c) = cache {
-            if c.pairs.iter().any(|p| is_coin_pair(p, coin) && p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)) {
+            if c.pairs.iter().any(|p| {
+                is_coin_pair(p, coin)
+                    && p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)
+                    && cached_coin_pair_has_required_strike(p)
+            }) {
                 if crate::config::discovery_logging_enabled() {
                     info!("  ⏩ Skipping {} {} (already in cache)", league, window.kalshi_ticker);
                 }
@@ -545,66 +587,83 @@ impl DiscoveryClient {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
         match self.gamma.lookup_market(&window.poly_slug).await {
             Ok(Some(info)) => {
-                let strike_check_enabled = std::env::var("BTC_STRIKE_CHECK")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(true);
-                let allow_missing = std::env::var("BTC_STRIKE_ALLOW_MISSING")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                // Default: 1bp of the Kalshi strike so the tolerance scales from
-                // BTC (~$1 at $100k, the old default) down to XRP/DOGE prices.
-                let relative_default = kalshi_market
-                    .as_ref()
-                    .and_then(|m| m.floor_strike)
-                    .map(|k| (k.abs() * COIN_STRIKE_TOLERANCE_BPS).max(f64::EPSILON))
-                    .unwrap_or(1.0);
-                let strike_tol = std::env::var("BTC_STRIKE_TOLERANCE")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(relative_default)
-                    .max(0.0);
-
-                if strike_check_enabled {
-                    let kalshi_strike = kalshi_market.as_ref().and_then(|m| m.floor_strike);
-                    let poly_strike = info.price_to_beat;
+                let strike_check_enabled = crypto_strike_check_enabled();
+                let require_numeric_match = require_crypto_strike_match();
+                let allow_missing = env_bool("BTC_STRIKE_ALLOW_MISSING", false);
+                let kalshi_strike = kalshi_market.as_ref().and_then(|m| m.floor_strike);
+                let poly_strike = info.price_to_beat;
+                let strike_tol = crypto_strike_tolerance(kalshi_strike);
+                let strike_source: Option<&'static str> = if strike_check_enabled {
                     match (kalshi_strike, poly_strike) {
                         (Some(k), Some(p)) => {
                             let diff = (k - p).abs();
-                            if diff > strike_tol {
+                            let rel = if k.abs() > f64::EPSILON { diff / k.abs() } else { 0.0 };
+                            // Implausible divergence => almost certainly a scrape/parse
+                            // error or a mismatched window. Reject as bad data.
+                            if rel > crypto_strike_sanity_frac() {
                                 let msg = format!(
-                                    "{league}: strike mismatch (kalshi=${:.4} poly=${:.4} diff=${:.4} > tol=${:.4})",
+                                    "{league}: implausible strike divergence (kalshi=${:.6} poly=${:.6} diff=${:.6} rel={:.4}) — bad data, skipping",
+                                    k, p, diff, rel
+                                );
+                                result.errors.push(msg.clone());
+                                warn!("{}", msg);
+                                return result;
+                            }
+                            let matched = crypto_strikes_match(k, p, strike_tol);
+                            // Strict mode (EXEC_REQUIRE_CRYPTO_STRIKE_MATCH=1) keeps the
+                            // old behavior: require near-equal strikes.
+                            if require_numeric_match && !matched {
+                                let msg = format!(
+                                    "{league}: strike mismatch, strict mode (kalshi=${:.4} poly=${:.4} diff=${:.4} > tol=${:.4})",
                                     k, p, diff, strike_tol
                                 );
                                 result.errors.push(msg.clone());
                                 warn!("{}", msg);
                                 return result;
                             }
+                            // Default: keep the pair carrying BOTH exact strikes. A
+                            // divergence is allowed here because the execution
+                            // directional gate only takes the payoff-dominant side
+                            // (poly<=kalshi => buy Up, kalshi<=poly => buy Down).
+                            // Rejecting divergence here would drop safe arbs.
+                            if matched { Some("poly_open_match") } else { Some("poly_open_divergent") }
                         }
                         // Polymarket dropped the numeric "price to beat" from 15m
-                        // crypto markets in 2026: the market now resolves against its
-                        // own window-open price — the same reference Kalshi's strike
-                        // pins — so the self-referential wording satisfies the check.
-                        (Some(_), None) if info.strike_self_referential => {
+                        // crypto markets in 2026. That wording is not enough for
+                        // live arbitrage by default because the two venues can anchor
+                        // to different open prints. It is only accepted when the new
+                        // numeric-match requirement is explicitly disabled.
+                        (Some(_), None) if info.strike_self_referential && !require_numeric_match => {
                             if crate::config::discovery_logging_enabled() {
                                 info!(
-                                    "  ✓ {} strike check: Poly market is self-referential (resolves vs window open)",
+                                    "  ⚠️ {} strike check: Poly is self-referential; numeric match disabled",
                                     league
                                 );
                             }
+                            Some("poly_self_referential_allowed")
+                        }
+                        _ if allow_missing && !require_numeric_match => {
+                            if crate::config::discovery_logging_enabled() {
+                                warn!(
+                                    "  ⚠️ {} strike check: allowing missing numeric strike (kalshi={:?} poly={:?})",
+                                    league, kalshi_strike, poly_strike
+                                );
+                            }
+                            Some("missing_allowed")
                         }
                         _ => {
-                            if !allow_missing {
-                                let msg = format!(
-                                    "{league}: strike missing (kalshi={:?} poly={:?})",
-                                    kalshi_strike, poly_strike
-                                );
-                                result.errors.push(msg.clone());
-                                warn!("{}", msg);
-                                return result;
-                            }
+                            let msg = format!(
+                                "{league}: strike missing numeric match (kalshi={:?} poly={:?}, self_ref={}, require_numeric={})",
+                                kalshi_strike, poly_strike, info.strike_self_referential, require_numeric_match
+                            );
+                            result.errors.push(msg.clone());
+                            warn!("{}", msg);
+                            return result;
                         }
                     }
-                }
+                } else {
+                    Some("check_disabled")
+                };
 
                 result.pairs.push(MarketPair {
                     pair_id: format!("{}-{}-{}", league, window.poly_slug, window.kalshi_ticker).into(),
@@ -617,6 +676,9 @@ impl DiscoveryClient {
                     poly_yes_token: info.yes_token.into(),
                     poly_no_token: info.no_token.into(),
                     poly_fee_bps: info.taker_fee_bps,
+                    kalshi_strike,
+                    poly_strike,
+                    strike_source: strike_source.map(|s| s.into()),
                     line_value: None,
                     team_suffix: None,
                 });
@@ -1140,6 +1202,9 @@ impl DiscoveryClient {
                                 poly_yes_token: poly_yes_token.into(),
                                 poly_no_token: poly_no_token.into(),
                                 poly_fee_bps: info.taker_fee_bps,
+                                kalshi_strike: None,
+                                poly_strike: None,
+                                strike_source: None,
                                 line_value: task.market.floor_strike,
                                 team_suffix: team_suffix.map(|s| s.into()),
                             })
@@ -1296,6 +1361,16 @@ fn is_coin_pair(pair: &MarketPair, coin: &CoinConfig) -> bool {
     pair.league.as_ref().eq_ignore_ascii_case(coin.league)
 }
 
+fn cached_coin_pair_has_required_strike(pair: &MarketPair) -> bool {
+    if !crypto_strike_check_enabled() || !require_crypto_strike_match() {
+        return true;
+    }
+    match (pair.kalshi_strike, pair.poly_strike) {
+        (Some(k), Some(p)) => crypto_strikes_match(k, p, crypto_strike_tolerance(Some(k))),
+        _ => false,
+    }
+}
+
 /// Prune all enabled coins' pairs to their current 15m windows.
 /// Returns (any_removed, every_enabled_coin_has_a_current_pair).
 fn retain_coin_pairs_to_current_windows(
@@ -1325,7 +1400,8 @@ fn retain_coin_pairs_to_window(
     let mut has_current = false;
     pairs.retain(|p| {
         if is_coin_pair(p, coin) {
-            let keep = p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker);
+            let keep = p.kalshi_event_ticker.eq_ignore_ascii_case(&window.kalshi_ticker)
+                && cached_coin_pair_has_required_strike(p);
             if keep {
                 has_current = true;
             }
@@ -1764,6 +1840,18 @@ mod tests {
     fn test_kalshi_date_to_iso() {
         assert_eq!(kalshi_date_to_iso("25DEC27"), "2025-12-27");
         assert_eq!(kalshi_date_to_iso("25JAN01"), "2025-01-01");
+    }
+
+    #[test]
+    fn test_default_coin_strike_tolerance_is_exact() {
+        assert_eq!(COIN_STRIKE_TOLERANCE_DEFAULT, 0.0);
+    }
+
+    #[test]
+    fn test_crypto_strikes_match_with_tolerance() {
+        assert!(crypto_strikes_match(65_000.0, 65_000.0, 0.0));
+        assert!(!crypto_strikes_match(64_970.0, 65_000.0, 0.0));
+        assert!(crypto_strikes_match(64_970.0, 65_000.0, 30.0));
     }
 
     #[test]

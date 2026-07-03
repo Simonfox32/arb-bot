@@ -60,6 +60,15 @@ pub struct MarketPair {
     /// Polymarket taker fee in basis points (per-market)
     #[serde(default)]
     pub poly_fee_bps: u16,
+    /// Kalshi crypto strike/reference price, when discovery can read it.
+    #[serde(default)]
+    pub kalshi_strike: Option<f64>,
+    /// Polymarket crypto strike/reference price, when Gamma exposes it.
+    #[serde(default)]
+    pub poly_strike: Option<f64>,
+    /// How discovery validated strike equivalence for crypto pairs.
+    #[serde(default)]
+    pub strike_source: Option<Arc<str>>,
     /// Line value for spread/total markets (if applicable)
     pub line_value: Option<f64>,
     /// Team suffix for team-specific markets
@@ -1224,6 +1233,9 @@ mod tests {
             poly_yes_token: format!("yes_token_{}", id).into(),
             poly_no_token: format!("no_token_{}", id).into(),
             poly_fee_bps: 0,
+            kalshi_strike: None,
+            poly_strike: None,
+            strike_source: None,
             line_value: None,
             team_suffix: None,
         }
@@ -1514,6 +1526,9 @@ mod tests {
             poly_yes_token: "yes_token_cfc".into(),
             poly_no_token: "no_token_cfc".into(),
             poly_fee_bps: 0,
+            kalshi_strike: None,
+            poly_strike: None,
+            strike_source: None,
             line_value: None,
             team_suffix: Some("CFC".into()),
         };

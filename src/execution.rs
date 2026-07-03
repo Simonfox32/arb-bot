@@ -159,11 +159,61 @@ fn env_bool(key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+fn exec_sizing_logs_enabled() -> bool {
+    env_bool("EXEC_LOG_SIZING", false) || order_debug_enabled()
+}
+
 fn env_i64(key: &str, default: i64) -> i64 {
     std::env::var(key)
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(default)
+}
+
+fn kalshi_first_poly_precheck_reject(
+    live_ask_cents: u16,
+    live_size: u16,
+    contracts: i64,
+    max_price_cents: i64,
+) -> Option<&'static str> {
+    if live_ask_cents == 0 {
+        Some("kalshi_first_poly_book_no_ask")
+    } else if live_ask_cents as i64 > max_price_cents {
+        Some("kalshi_first_poly_price_worse")
+    } else if (live_size as i64) < contracts {
+        Some("kalshi_first_poly_book_thin")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod execution_safety_tests {
+    use super::{kalshi_first_poly_precheck_reject, should_count_auto_blacklist_failure};
+
+    #[test]
+    fn kalshi_first_poly_precheck_rejects_unhedgeable_book() {
+        assert_eq!(
+            kalshi_first_poly_precheck_reject(0, 10, 10, 45),
+            Some("kalshi_first_poly_book_no_ask")
+        );
+        assert_eq!(
+            kalshi_first_poly_precheck_reject(46, 10, 10, 45),
+            Some("kalshi_first_poly_price_worse")
+        );
+        assert_eq!(
+            kalshi_first_poly_precheck_reject(45, 9, 10, 45),
+            Some("kalshi_first_poly_book_thin")
+        );
+        assert_eq!(kalshi_first_poly_precheck_reject(45, 10, 10, 45), None);
+    }
+
+    #[test]
+    fn auto_blacklist_counts_exposure_not_clean_no_fill() {
+        assert!(!should_count_auto_blacklist_failure(true, true));
+        assert!(!should_count_auto_blacklist_failure(false, false));
+        assert!(should_count_auto_blacklist_failure(false, true));
+    }
 }
 
 /// Identifies this bot process in every shadow JSONL row, so restart boundaries
@@ -194,6 +244,10 @@ fn min_contracts_for_poly_notional(price_cents: i64, min_notional_cents: i64) ->
         return i64::MAX;
     }
     (min_notional_cents + price_cents - 1) / price_cents
+}
+
+fn should_count_auto_blacklist_failure(success: bool, any_leg_filled: bool) -> bool {
+    !success && any_leg_filled
 }
 
 /// Append one JSONL row atomically: run metadata is injected, the full line is
@@ -328,6 +382,52 @@ fn simulate_shadow_outcome(
             "hedge_failed"
         };
         (outcome, -unwind_loss_per_contract * contracts)
+    }
+}
+
+fn crypto_directional_gate_enabled() -> bool {
+    std::env::var("EXEC_CRYPTO_DIRECTIONAL_GATE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true)
+}
+
+fn crypto_gate_tol_frac() -> f64 {
+    std::env::var("EXEC_CRYPTO_STRIKE_GATE_TOL_BPS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v >= 0.0)
+        .unwrap_or(0.0)
+        / 10_000.0
+}
+
+/// Whether taking `arb` is payoff-safe given the two window-open strikes.
+///
+/// The crypto up/down legs can BOTH lose when the venues resolve against
+/// different reference prices and the final price lands between the strikes.
+/// `PolyYesKalshiNo` (buy Poly-Up + Kalshi-Down) never double-loses when
+/// `poly_strike <= kalshi_strike`; `KalshiYesPolyNo` when `kalshi_strike <= poly_strike`.
+/// `tol_frac` is a relative execution cushion so exactly/near-equal strikes pass
+/// both ways. Non-directional arb types are never gated.
+/// Human-readable Up/Down legs for a crypto arb direction, as `(kalshi_side, poly_side)`.
+/// Verified live 2026-07-03 that YES=Up on BOTH venues: Poly outcomes are ["Up","Down"]
+/// with token[0]=Up=YES; Kalshi KX*15M markets ask "price up?" and resolve YES when
+/// close >= open. So `KalshiYesPolyNo` = buy Kalshi-Up + Poly-Down, and
+/// `PolyYesKalshiNo` = buy Poly-Up + Kalshi-Down.
+fn arb_updown_legs(arb: ArbType) -> (&'static str, &'static str) {
+    match arb {
+        ArbType::PolyYesKalshiNo => ("DOWN", "UP"),
+        ArbType::KalshiYesPolyNo => ("UP", "DOWN"),
+        ArbType::PolyOnly => ("-", "UP/DOWN"),
+        ArbType::KalshiOnly => ("UP/DOWN", "-"),
+    }
+}
+
+fn crypto_direction_safe(arb: ArbType, kalshi_strike: f64, poly_strike: f64, tol_frac: f64) -> bool {
+    let tol = kalshi_strike.abs() * tol_frac;
+    match arb {
+        ArbType::PolyYesKalshiNo => poly_strike <= kalshi_strike + tol,
+        ArbType::KalshiYesPolyNo => kalshi_strike <= poly_strike + tol,
+        _ => true,
     }
 }
 
@@ -803,6 +903,37 @@ pub(crate) async fn discord_alert(message: &str) {
         .await;
 }
 
+/// Per-key cooldown gate. Returns true at most once per `cooldown_secs` for a
+/// given `key`, false otherwise. Used to throttle BOTH hot-path Discord alerts
+/// and their matching log lines (crypto WS ticks fire ~100x/sec, so an ungated
+/// warn!/webhook would flood logs and hit Discord's rate limit). Keys that embed
+/// the per-window `pair_id` therefore fire ~once per 15m window per market.
+pub(crate) fn alert_throttle_ok(key: &str, cooldown_secs: u64) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    let now = crate::types::unix_time_ms() / 1000;
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if let Some(&last) = guard.get(key) {
+        if now.saturating_sub(last) < cooldown_secs {
+            return false;
+        }
+    }
+    guard.insert(key.to_string(), now);
+    if guard.len() > 4096 {
+        // bound memory: drop entries well past their cooldown
+        guard.retain(|_, &mut t| now.saturating_sub(t) < cooldown_secs.saturating_mul(4).max(1));
+    }
+    true
+}
+
+/// Discord alert with a per-key cooldown (see `alert_throttle_ok`).
+pub(crate) async fn discord_alert_throttled(key: &str, cooldown_secs: u64, message: &str) {
+    if alert_throttle_ok(key, cooldown_secs) {
+        discord_alert(message).await;
+    }
+}
+
 // =============================================================================
 // EXECUTION ENGINE
 // =============================================================================
@@ -1026,8 +1157,14 @@ impl ExecutionEngine {
         let row = serde_json::json!({
             "ts_ms": crate::types::unix_time_ms(),
             "detected_at_ms": req.detected_at_ms,
+            "pair_id": pair.pair_id,
             "market": pair.description,
             "league": pair.league,
+            "poly_slug": pair.poly_slug,
+            "kalshi_market_ticker": pair.kalshi_market_ticker,
+            "kalshi_strike": pair.kalshi_strike,
+            "poly_strike": pair.poly_strike,
+            "strike_source": pair.strike_source,
             "arb_type": format!("{:?}", req.arb_type),
             "contracts": contracts.max(0),
             "event": "candidate_rejected",
@@ -1131,6 +1268,12 @@ impl ExecutionEngine {
     ) {
         let state = self.state.clone();
         let market_idx = req.market_id as usize;
+        let pair_id = pair.pair_id.to_string();
+        let poly_slug = pair.poly_slug.to_string();
+        let kalshi_market_ticker = pair.kalshi_market_ticker.to_string();
+        let kalshi_strike = pair.kalshi_strike;
+        let poly_strike = pair.poly_strike;
+        let strike_source = pair.strike_source.as_ref().map(|s| s.to_string());
         let description = pair.description.to_string();
         let league = pair.league.to_string();
         let arb_type = format!("{:?}", req.arb_type);
@@ -1342,8 +1485,14 @@ impl ExecutionEngine {
             let row = serde_json::json!({
                 "ts_ms": crate::types::unix_time_ms(),
                 "detected_at_ms": detected_at_ms,
+                "pair_id": pair_id,
                 "market": description.clone(),
                 "league": league.clone(),
+                "poly_slug": poly_slug,
+                "kalshi_market_ticker": kalshi_market_ticker,
+                "kalshi_strike": kalshi_strike,
+                "poly_strike": poly_strike,
+                "strike_source": strike_source,
                 "arb_type": arb_type,
                 "contracts": contracts,
                 "est_profit_cents": est_profit_cents,
@@ -1485,8 +1634,14 @@ impl ExecutionEngine {
                 let paper_snapshot = shadow_pnl.paper.lock().await.snapshot();
                 let pnl_row = serde_json::json!({
                     "ts_ms": crate::types::unix_time_ms(),
+                    "pair_id": pair_id,
                     "market": description,
                     "league": league,
+                    "poly_slug": poly_slug,
+                    "kalshi_market_ticker": kalshi_market_ticker,
+                    "kalshi_strike": kalshi_strike,
+                    "poly_strike": poly_strike,
+                    "strike_source": strike_source,
                     "contracts": contracts,
                     "decision_ms": selected_sample.ms,
                     "event": "candidate_deduped",
@@ -1589,8 +1744,14 @@ impl ExecutionEngine {
 
             let pnl_row = serde_json::json!({
                 "ts_ms": crate::types::unix_time_ms(),
+                "pair_id": pair_id,
                 "market": description,
                 "league": league,
+                "poly_slug": poly_slug,
+                "kalshi_market_ticker": kalshi_market_ticker,
+                "kalshi_strike": kalshi_strike,
+                "poly_strike": poly_strike,
+                "strike_source": strike_source,
                 "contracts": contracts,
                 "decision_ms": selected_sample.ms,
                 "event": if paper_counted { "paper_trade_accepted" } else { "paper_trade_rejected" },
@@ -1725,16 +1886,83 @@ impl ExecutionEngine {
             .pair()
             .ok_or_else(|| anyhow!("No pair for market_id {}", market_id))?;
 
+        // ======================================================
+        // CRYPTO STRIKE-DIRECTION GATE (+ unsafe-direction alert)
+        // Only take the payoff-dominant side when the two venues anchor to
+        // different window-open strikes (else a final price between the strikes
+        // loses BOTH legs). Sports pairs carry None strikes and are unaffected.
+        // The alert fires whenever an unsafe direction is seen — even when the
+        // gate is in measurement-only mode (EXEC_CRYPTO_DIRECTIONAL_GATE=0) — so
+        // Discord always warns; only the skip/return is gated.
+        // ======================================================
+        if let (Some(ks), Some(ps)) = (pair.kalshi_strike, pair.poly_strike) {
+            if !crypto_direction_safe(req.arb_type, ks, ps, crypto_gate_tol_frac()) {
+                let gate_on = crypto_directional_gate_enabled();
+                // Throttle the noise (log + Discord) to ~once per window/market;
+                // the skip decision below is NOT throttled — it always applies.
+                if alert_throttle_ok(&format!("unsafe:{}", pair.pair_id), 900) {
+                    let (kside, pside) = arb_updown_legs(req.arb_type);
+                    warn!(
+                        "🚧 [{}] unsafe: Kalshi {} ${:.6} + Poly {} ${:.6} (up-on-higher/down-on-lower) — {}",
+                        pair.league, kside, ks, pside, ps,
+                        if gate_on { "SKIPPING" } else { "measuring (gate off)" }
+                    );
+                    let alert = format!(
+                        "⚠️ UNSAFE crypto direction {}\n{}  +{}¢/ct quoted\nKalshi {} @ ${:.4}   +   Poly {} @ ${:.4}   (${:.4} gap → both legs can lose)\n`{}`",
+                        if gate_on { "SKIPPED" } else { "(measuring, gate off)" },
+                        pair.league, req.profit_cents(),
+                        kside, ks, pside, ps, (ks - ps).abs(), pair.pair_id
+                    );
+                    tokio::spawn(async move { discord_alert(&alert).await; });
+                }
+                if gate_on {
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: self.clock.now_ns() - req.detected_ns,
+                        error: Some("strike_gate_unsafe_direction"),
+                    });
+                }
+            }
+        }
+
         // Calculate profit
         let profit_cents = req.profit_cents();
         let min_profit: i16 = min_profit_for_league(&pair.league);
         // ======================================================
         // DISCORD ALERT (fires when an exec-worthy request exists)
+        // Throttled per market/window; set ALERT_MIN_PROFIT_CENTS high to quiet.
         // ======================================================
-        let _min_profit = std::env::var("ALERT_MIN_PROFIT_CENTS")
+        let alert_min_profit = std::env::var("ALERT_MIN_PROFIT_CENTS")
             .ok()
             .and_then(|v| v.parse::<i16>().ok())
             .unwrap_or(1);
+        if env_bool("ALERT_CANDIDATES_ENABLED", true) && profit_cents >= alert_min_profit {
+            let dry = std::env::var("DRY_RUN").map(|v| v == "1").unwrap_or(false);
+            let pid = pair.pair_id.to_string();
+            let body = match (pair.kalshi_strike, pair.poly_strike) {
+                (Some(k), Some(p)) => {
+                    let (kside, pside) = arb_updown_legs(req.arb_type);
+                    let safe = crypto_direction_safe(req.arb_type, k, p, crypto_gate_tol_frac());
+                    format!(
+                        "Kalshi {} @ ${:.4}   +   Poly {} @ ${:.4}   {}",
+                        kside, k, pside, p,
+                        if safe { "✅ safe direction" } else { "⚠️ UNSAFE direction" }
+                    )
+                }
+                _ => format!("{:?}", req.arb_type),
+            };
+            let msg = format!(
+                "{} {} arb candidate  +{}¢/ct\n{}\n`{}`",
+                if dry { "🧪 [DRY-RUN]" } else { "🟡 LIVE" },
+                pair.league, profit_cents, body, pid
+            );
+            tokio::spawn(async move {
+                discord_alert_throttled(&format!("arb:{}", pid), 900, &msg).await;
+            });
+        }
         // Calculate requested contracts from current top-of-book sizes.
         // Sizes are stored as top-of-book quantity (contracts/shares), not notional cents.
         let default_ratio: f64 = std::env::var("EXEC_ORDER_SIZE_RATIO")
@@ -1898,10 +2126,12 @@ impl ExecutionEngine {
                 let worst_leg_cost =
                     min_needed.saturating_mul(poly_cost_per.max(kalshi_cost_per));
                 if min_needed <= book_limit && worst_leg_cost <= max_leg_cost_cents {
-                    info!(
-                        "[EXEC][SIZING] {} | poly leg {}c/ct: bumped {} → {} contracts to clear Polymarket $1 min notional (worst leg cost {}c)",
-                        pair.description, poly_cost_per, max_contracts, min_needed, worst_leg_cost
-                    );
+                    if exec_sizing_logs_enabled() {
+                        info!(
+                            "[EXEC][SIZING] {} | poly leg {}c/ct: bumped {} -> {} contracts to clear Polymarket $1 min notional (worst leg cost {}c)",
+                            pair.description, poly_cost_per, max_contracts, min_needed, worst_leg_cost
+                        );
+                    }
                     max_contracts = min_needed;
                 } else {
                     debug!(
@@ -1967,13 +2197,15 @@ impl ExecutionEngine {
         }
 
         // Diagnostic: log sizing inputs (after all adjustments so ratio_contracts is the real value)
-        info!(
-            "[EXEC][SIZING] {} | poly_book={} kalshi_book={} | poly_target={} kalshi_target={} | contracts={}",
-            pair.description,
-            poly_size_at_best, kalshi_size_at_best,
-            poly_target, kalshi_target,
-            max_contracts
-        );
+        if exec_sizing_logs_enabled() && self.should_log_detail(market_id).await {
+            info!(
+                "[EXEC][SIZING] {} | poly_book={} kalshi_book={} | poly_target={} kalshi_target={} | contracts={}",
+                pair.description,
+                poly_size_at_best, kalshi_size_at_best,
+                poly_target, kalshi_target,
+                max_contracts
+            );
+        }
 
         // Safety: In test mode, cap position size at 10 contracts
         // Note: Polymarket enforces a $1 minimum order value. At 40¢ per contract,
@@ -2236,6 +2468,11 @@ impl ExecutionEngine {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(10);
+        let max_cross_venue_spread_gap_cents: u16 =
+            std::env::var("EXEC_MAX_CROSS_VENUE_SPREAD_GAP_CENTS")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(0);
         let failure_cooldown_secs: u64 = std::env::var("EXEC_FAILURE_COOLDOWN_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -2494,6 +2731,66 @@ impl ExecutionEngine {
                         profit_cents: 0,
                         latency_ns: latency_to_exec,
                         error: Some("FILLRATE_FILTER_DYNAMIC_WIDE_SPREAD"),
+                    });
+                }
+            }
+
+            if is_cross_platform && max_cross_venue_spread_gap_cents > 0 {
+                let (poly_spread, kalshi_spread) = match req.arb_type {
+                    ArbType::PolyYesKalshiNo => (poly_yes_depth.spread, kalshi_no_depth.spread),
+                    ArbType::KalshiYesPolyNo => (poly_no_depth.spread, kalshi_yes_depth.spread),
+                    _ => (0, 0),
+                };
+                let spread_gap = if poly_spread >= kalshi_spread {
+                    poly_spread - kalshi_spread
+                } else {
+                    kalshi_spread - poly_spread
+                };
+                if spread_gap > max_cross_venue_spread_gap_cents {
+                    let detail = serde_json::json!({
+                        "poly_spread_cents": poly_spread,
+                        "kalshi_spread_cents": kalshi_spread,
+                        "spread_gap_cents": spread_gap,
+                        "max_spread_gap_cents": max_cross_venue_spread_gap_cents,
+                    });
+                    let log_detail = self.should_log_detail(market_id).await;
+                    if log_detail {
+                        if order_debug {
+                            info!(
+                                "[EXEC][FILLRATE] Skip spread-gap mismatch: gap={}c > max={}c (poly={}c, kalshi={}c, pair={}, type={:?})",
+                                spread_gap,
+                                max_cross_venue_spread_gap_cents,
+                                poly_spread,
+                                kalshi_spread,
+                                pair.description,
+                                req.arb_type
+                            );
+                        } else {
+                            info!(
+                                "[EXEC] Skip filter: {} reason=spread_gap_mismatch gap={} max={}",
+                                pair.description,
+                                spread_gap,
+                                max_cross_venue_spread_gap_cents
+                            );
+                        }
+                    }
+                    self.record_shadow_reject(
+                        &req,
+                        &pair,
+                        max_contracts,
+                        "spread_gap_mismatch",
+                        "filter",
+                        profit_cents,
+                        Some(detail),
+                    )
+                    .await;
+                    self.release_in_flight(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents: 0,
+                        latency_ns: latency_to_exec,
+                        error: Some("FILLRATE_FILTER_SPREAD_GAP_MISMATCH"),
                     });
                 }
             }
@@ -2797,8 +3094,9 @@ impl ExecutionEngine {
             )) => {
                 let matched = yes_filled.min(no_filled);
                 let fill_diff = (yes_filled - no_filled).abs();
-                let full_fill = yes_filled > 0 && no_filled > 0 && fill_diff <= 1;
-                let success = matched > 0;
+                let full_fill = yes_filled > 0 && no_filled > 0 && fill_diff == 0;
+                let success = full_fill;
+                let any_leg_filled = yes_filled > 0 || no_filled > 0;
                 let actual_profit = matched as i16 * 100 - (yes_cost + no_cost) as i16;
                 if !order_debug {
                     if full_fill {
@@ -3214,10 +3512,12 @@ Type: {:?}",
                 final_record.outcome = outcome;
                 self.analytics.record(final_record);
 
-                // Auto-blacklist: track successes and failures
+                // Auto-blacklist only dangerous execution failures. A clean IOC
+                // miss with zero fills is expected on fast crypto books and should
+                // not shut the market down for five minutes.
                 if success {
                     self.failure_tracker.lock().await.record_success(market_id);
-                } else {
+                } else if should_count_auto_blacklist_failure(success, any_leg_filled) {
                     let cooldown = self.failure_tracker.lock().await.record_failure(market_id);
                     let fail_count = self.failure_tracker.lock().await.failure_count(market_id);
                     if !cooldown.is_zero() {
@@ -3233,6 +3533,11 @@ Type: {:?}",
                         ))
                         .await;
                     }
+                } else {
+                    debug!(
+                        "[EXEC] Clean no-fill for {}; not counting toward auto-blacklist",
+                        pair.description
+                    );
                 }
 
                 Ok(ExecutionResult {
@@ -3618,19 +3923,23 @@ Type: {:?}",
             ));
                     }
 
-                    // PRE-CHECK: Re-read Poly book depth before committing Kalshi capital.
+                    // PRE-CHECK: Re-read Poly book before committing Kalshi capital.
                     // The confirmation snapshot may be stale by the time we execute.
                     {
                         let market_state = &self.state.markets[req.market_id as usize];
-                        let (_poly_yes_ask, _poly_no_ask, poly_yes_size, _poly_no_size) =
+                        let (poly_yes_ask, _poly_no_ask, poly_yes_size, _poly_no_size) =
                             market_state.poly.load();
-                        let live_poly_size = poly_yes_size as i64;
-                        if live_poly_size < contracts {
+                        if let Some(reason) = kalshi_first_poly_precheck_reject(
+                            poly_yes_ask,
+                            poly_yes_size,
+                            contracts,
+                            poly_max_price_cents,
+                        ) {
                             warn!(
-                    "[EXEC][KALSHI-FIRST] ❌ Poly YES book too thin: live_size={} < contracts={} → aborting before Kalshi",
-                    live_poly_size, contracts
+                    "[EXEC][KALSHI-FIRST] ❌ Poly YES hedge unsafe before Kalshi: ask={}c max={}c size={} contracts={} reason={}",
+                    poly_yes_ask, poly_max_price_cents, poly_yes_size, contracts, reason
                 );
-                            return Err(anyhow!("kalshi_first_poly_book_thin"));
+                            return Err(anyhow!(reason));
                         }
                     }
 
@@ -5202,18 +5511,22 @@ P&L: {}{}c",
             ));
                     }
 
-                    // PRE-CHECK: Re-read Poly book depth before committing Kalshi capital.
+                    // PRE-CHECK: Re-read Poly book before committing Kalshi capital.
                     {
                         let market_state = &self.state.markets[req.market_id as usize];
-                        let (_poly_yes_ask, _poly_no_ask, _poly_yes_size, poly_no_size) =
+                        let (_poly_yes_ask, poly_no_ask, _poly_yes_size, poly_no_size) =
                             market_state.poly.load();
-                        let live_poly_size = poly_no_size as i64;
-                        if live_poly_size < contracts {
+                        if let Some(reason) = kalshi_first_poly_precheck_reject(
+                            poly_no_ask,
+                            poly_no_size,
+                            contracts,
+                            poly_max_price_cents,
+                        ) {
                             warn!(
-                    "[EXEC][KALSHI-FIRST] ❌ Poly NO book too thin: live_size={} < contracts={} → aborting before Kalshi",
-                    live_poly_size, contracts
+                    "[EXEC][KALSHI-FIRST] ❌ Poly NO hedge unsafe before Kalshi: ask={}c max={}c size={} contracts={} reason={}",
+                    poly_no_ask, poly_max_price_cents, poly_no_size, contracts, reason
                 );
-                            return Err(anyhow!("kalshi_first_poly_book_thin"));
+                            return Err(anyhow!(reason));
                         }
                     }
 
@@ -7163,9 +7476,14 @@ pub async fn run_execution_loop(
                                     || low.contains("poly paused")
                                     || low.contains("disabled")
                                     || low.contains("insufficient liquidity")
+                                    || low.contains("insufficient venue balance")
                                     || low.contains("fillrate_filter")
                                     || low.contains("cooldown")
                                     || low.contains("partial/no fill")
+                                    || low.contains("strike_gate_unsafe_direction")
+                                    || low.contains("auto-blacklisted")
+                                    || low.contains("circuit breaker")
+                                    || low.contains("naked kalshi position")
                                     || low.contains("already in-flight");
                                 if noisy {
                                     tracing::debug!(
@@ -7250,6 +7568,23 @@ mod sizing_tests {
         assert_eq!(quantize_poly_sell_size(0.005), 0.0); // too small to sell
         assert_eq!(quantize_poly_sell_size(f64::NAN), 0.0);
         assert_eq!(quantize_poly_sell_size(-1.0), 0.0);
+    }
+
+    #[test]
+    fn crypto_direction_gate_blocks_losing_side() {
+        use ArbType::{KalshiYesPolyNo, PolyYesKalshiNo};
+        // poly_strike < kalshi_strike: PolyYes (buy Up) is safe; KalshiYes unsafe.
+        assert!(crypto_direction_safe(PolyYesKalshiNo, 65_000.0, 64_970.0, 0.0));
+        assert!(!crypto_direction_safe(KalshiYesPolyNo, 65_000.0, 64_970.0, 0.0));
+        // poly_strike > kalshi_strike: mirror image.
+        assert!(!crypto_direction_safe(PolyYesKalshiNo, 64_970.0, 65_000.0, 0.0));
+        assert!(crypto_direction_safe(KalshiYesPolyNo, 64_970.0, 65_000.0, 0.0));
+        // Exactly equal strikes: both directions safe.
+        assert!(crypto_direction_safe(PolyYesKalshiNo, 65_000.0, 65_000.0, 0.0));
+        assert!(crypto_direction_safe(KalshiYesPolyNo, 65_000.0, 65_000.0, 0.0));
+        // Tolerance cushion lets a near-equal wrong-side pass (2bps of 65000 = 13).
+        assert!(crypto_direction_safe(PolyYesKalshiNo, 65_000.0, 65_010.0, 0.0002));
+        assert!(!crypto_direction_safe(PolyYesKalshiNo, 65_000.0, 65_050.0, 0.0002));
     }
 
     #[test]
