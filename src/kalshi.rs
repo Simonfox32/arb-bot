@@ -274,6 +274,154 @@ pub struct KalshiOrderResponse {
     pub order: KalshiOrderDetails,
 }
 
+// =============================================================================
+// Order API v2 (2026-07: v1 POST /portfolio/orders returns 410 Gone)
+// =============================================================================
+// V2 is a single-book model: `bid` = buy YES, `ask` = sell YES, price is the
+// YES price as a fixed-point dollar string. NO-side orders are expressed as
+// the complementary YES order (buy NO @c == sell YES @100−c). The old
+// KalshiOrderRequest remains the internal representation; create_order
+// converts at the wire.
+
+/// Map (action, side, side_price_cents) → (v2 book side, YES price cents).
+fn v2_book_side_and_yes_cents(
+    action: &str,
+    side: &str,
+    price_cents: i64,
+) -> (&'static str, i64) {
+    match (action, side) {
+        ("buy", "yes") => ("bid", price_cents),
+        ("sell", "yes") => ("ask", price_cents),
+        ("buy", "no") => ("ask", 100 - price_cents),
+        ("sell", "no") => ("bid", 100 - price_cents),
+        _ => ("bid", price_cents), // unreachable by construction
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct KalshiOrderRequestV2 {
+    pub ticker: String,
+    /// "bid" (buy YES) or "ask" (sell YES).
+    pub side: &'static str,
+    /// Fixed-point contracts, e.g. "2.00".
+    pub count: String,
+    /// Fixed-point YES dollars, e.g. "0.53".
+    pub price: String,
+    pub time_in_force: &'static str,
+    /// On a self-cross: "taker_at_cross" cancels the incoming portion,
+    /// "maker" cancels our resting order. Sells use "maker" so a maker-mode
+    /// unwind can never be blocked by (or fill against) our own rest.
+    pub self_trade_prevention_type: &'static str,
+    pub client_order_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiration_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_only: Option<bool>,
+}
+
+impl KalshiOrderRequestV2 {
+    pub fn from_v1(req: &KalshiOrderRequest<'_>) -> Self {
+        let side_price = req.yes_price.or(req.no_price).unwrap_or(50);
+        let (book_side, yes_cents) =
+            v2_book_side_and_yes_cents(req.action, req.side, side_price);
+        let yes_cents = yes_cents.clamp(1, 99);
+        let (time_in_force, expiration_time) = match req.time_in_force {
+            Some("immediate_or_cancel") => ("immediate_or_cancel", None),
+            Some("fill_or_kill") => ("fill_or_kill", None),
+            // GTC carries the mandatory server-side TTL (expiration_ts).
+            _ => ("good_till_canceled", req.expiration_ts),
+        };
+        Self {
+            ticker: req.ticker.to_string(),
+            side: book_side,
+            count: format!("{}.00", req.count),
+            price: format!("0.{:02}", yes_cents),
+            time_in_force,
+            self_trade_prevention_type: if req.action == "sell" {
+                "maker"
+            } else {
+                "taker_at_cross"
+            },
+            client_order_id: req.client_order_id.to_string(),
+            expiration_time,
+            post_only: None,
+        }
+    }
+}
+
+/// V2 create-order response (201): flat shape, fixed-point strings, no status.
+#[derive(Debug, Clone, Deserialize)]
+pub struct KalshiOrderResponseV2 {
+    pub order_id: String,
+    #[serde(default)]
+    pub client_order_id: Option<String>,
+    #[serde(default)]
+    pub fill_count: Option<String>,
+    #[serde(default)]
+    pub remaining_count: Option<String>,
+    #[serde(default)]
+    pub average_fill_price: Option<String>,
+    #[serde(default)]
+    pub average_fee_paid: Option<String>,
+    #[serde(default)]
+    pub ts_ms: Option<i64>,
+}
+
+impl KalshiOrderResponseV2 {
+    /// Convert to the legacy response shape so every downstream consumer
+    /// (fill parsing, hedge triggers, tests) keeps one code path. Status is
+    /// synthesized: v2 has none.
+    pub fn into_legacy(self) -> KalshiOrderResponse {
+        let filled = parse_fp_count(&self.fill_count).unwrap_or(0);
+        let remaining = parse_fp_count(&self.remaining_count).unwrap_or(0);
+        let status = if remaining > 0 {
+            "resting"
+        } else if filled > 0 {
+            "executed"
+        } else {
+            "canceled"
+        };
+        // Notional cost = filled × avg price (fees reported separately by v2).
+        let cost_dollars = self.average_fill_price.as_deref().and_then(|p| {
+            p.trim()
+                .parse::<f64>()
+                .ok()
+                .map(|px| format!("{:.6}", px * filled as f64))
+        });
+        KalshiOrderResponse {
+            order: KalshiOrderDetails {
+                order_id: self.order_id,
+                status: status.to_string(),
+                ticker: None,
+                remaining_count: None,
+                initial_count: None,
+                fill_count: None,
+                taker_fill_count: None,
+                maker_fill_count: None,
+                place_count: None,
+                taker_fill_cost: None,
+                maker_fill_cost: None,
+                fill_count_fp: self.fill_count,
+                initial_count_fp: None,
+                remaining_count_fp: self.remaining_count,
+                taker_fill_cost_dollars: cost_dollars,
+                maker_fill_cost_dollars: None,
+            },
+        }
+    }
+}
+
+/// V2 cancel response: carries only how many contracts were removed from the
+/// book — NO fill info. Callers needing fills must follow with get_order.
+#[derive(Debug, Clone, Deserialize)]
+pub struct KalshiCancelResponseV2 {
+    pub order_id: String,
+    #[serde(default)]
+    pub reduced_by: Option<String>,
+    #[serde(default)]
+    pub ts_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct KalshiOrderDetails {
     pub order_id: String,
@@ -662,13 +810,16 @@ impl KalshiApiClient {
             .map_err(|e| anyhow::anyhow!("Kalshi JSON parse error: {} | body={}", e, body_txt))
     }
 
-    /// Create an order on Kalshi
+    /// Create an order on Kalshi. Since 2026-07 the v1 endpoint returns
+    /// 410 Gone; the v1 request is converted to the v2 single-book shape at
+    /// the wire and the v2 response converted back, so callers are unchanged.
     pub async fn create_order(
         &self,
         order: &KalshiOrderRequest<'_>,
     ) -> Result<KalshiOrderResponse> {
-        let path = "/portfolio/orders";
-        self.post(path, order).await
+        let v2 = KalshiOrderRequestV2::from_v1(order);
+        let resp: KalshiOrderResponseV2 = self.post("/portfolio/events/orders", &v2).await?;
+        Ok(resp.into_legacy())
     }
 
     /// Place a resting (GTC) limit BUY with a server-side TTL.
@@ -714,12 +865,19 @@ impl KalshiApiClient {
         Ok(resp)
     }
 
-    /// Cancel a resting order. The response carries the order's final state
-    /// including any fills that landed before the cancel — parse it with the
-    /// same fixed-point logic as placement (cancel NEVER implies zero fill).
+    /// Cancel a resting order (v2). The v2 cancel response carries only
+    /// `reduced_by` — NO fill info — so this follows up with get_order and
+    /// returns the order's final state. A cancel NEVER implies zero fill; if
+    /// the follow-up read fails, this errors so the caller reconciles rather
+    /// than assuming anything.
     pub async fn cancel_order(&self, order_id: &str) -> Result<KalshiOrderResponse> {
-        let path = format!("/portfolio/orders/{}", order_id);
-        self.delete(&path).await
+        let path = format!("/portfolio/events/orders/{}", order_id);
+        let cancel: KalshiCancelResponseV2 = self.delete(&path).await?;
+        debug!(
+            "[KALSHI] cancel {} reduced_by={:?}",
+            cancel.order_id, cancel.reduced_by
+        );
+        self.get_order(order_id).await
     }
 
     /// Fetch a single order's current state (fill reconciliation / cancel races).
@@ -2208,6 +2366,112 @@ mod order_request_tests {
 
         tracker.forget("ord-1").await;
         assert!(tracker.snapshot("ord-1").await.is_none());
+    }
+
+    /// V2 single-book mapping: buy/sell × yes/no → bid/ask at the YES price.
+    /// A sign error here trades the WRONG SIDE of the book with real money.
+    #[test]
+    fn v2_mapping_covers_all_four_action_side_combos() {
+        // (action, side, side_price_cents, expected_book_side, expected_price_str)
+        let cases = [
+            ("buy", "yes", 53, "bid", "0.53"),
+            ("sell", "yes", 53, "ask", "0.53"),
+            ("buy", "no", 37, "ask", "0.63"),  // buy NO @37 == sell YES @63
+            ("sell", "no", 37, "bid", "0.63"), // sell NO @37 == buy YES @63
+        ];
+        for (action, side, cents, want_side, want_price) in cases {
+            let side_static: &'static str = if side == "yes" { "yes" } else { "no" };
+            let v1 = if action == "buy" {
+                KalshiOrderRequest::ioc_buy(
+                    Cow::Borrowed("T"),
+                    side_static,
+                    cents,
+                    2,
+                    Cow::Borrowed("id"),
+                )
+            } else {
+                KalshiOrderRequest::ioc_sell(
+                    Cow::Borrowed("T"),
+                    side_static,
+                    cents,
+                    2,
+                    Cow::Borrowed("id"),
+                )
+            };
+            let v2 = KalshiOrderRequestV2::from_v1(&v1);
+            assert_eq!(v2.side, want_side, "{} {} @{}", action, side, cents);
+            assert_eq!(v2.price, want_price, "{} {} @{}", action, side, cents);
+            assert_eq!(v2.count, "2.00");
+            assert_eq!(v2.time_in_force, "immediate_or_cancel");
+            assert!(v2.expiration_time.is_none(), "IOC must not carry expiry");
+        }
+    }
+
+    /// Rest orders map to GTC + mandatory expiration_time; sells carry
+    /// self_trade_prevention_type=maker so unwinds can never be blocked by
+    /// our own rest.
+    #[test]
+    fn v2_rest_is_gtc_with_expiry_and_stp_rules_hold() {
+        let rest = KalshiOrderRequest::rest_buy(
+            Cow::Borrowed("T"),
+            "no",
+            37,
+            3,
+            1_800_000_000,
+            Cow::Borrowed("id"),
+        );
+        let v2 = KalshiOrderRequestV2::from_v1(&rest);
+        assert_eq!(v2.time_in_force, "good_till_canceled");
+        assert_eq!(v2.expiration_time, Some(1_800_000_000));
+        assert_eq!(v2.side, "ask");
+        assert_eq!(v2.price, "0.63");
+        assert_eq!(v2.self_trade_prevention_type, "taker_at_cross");
+
+        let sell = KalshiOrderRequest::ioc_sell(
+            Cow::Borrowed("T"),
+            "no",
+            29,
+            1,
+            Cow::Borrowed("id"),
+        );
+        assert_eq!(
+            KalshiOrderRequestV2::from_v1(&sell).self_trade_prevention_type,
+            "maker"
+        );
+        let json = serde_json::to_string(&v2).unwrap();
+        assert!(json.contains("\"count\":\"3.00\""), "count must be a string: {}", json);
+        assert!(json.contains("\"price\":\"0.63\""), "price must be a string: {}", json);
+        assert!(json.contains("self_trade_prevention_type"), "{}", json);
+    }
+
+    /// V2 responses have no status field — it is synthesized from the counts.
+    /// The 2026-06-13 lesson in v2 form: fill_count must parse, never read 0.
+    #[test]
+    fn v2_response_synthesizes_status_and_parses_fills() {
+        let resting: KalshiOrderResponseV2 = serde_json::from_str(
+            r#"{"order_id":"o1","fill_count":"0.00","remaining_count":"3.00","ts_ms":1}"#,
+        )
+        .unwrap();
+        let r = resting.into_legacy();
+        assert_eq!(r.order.status, "resting");
+        assert_eq!(r.order.filled_count(), 0);
+        assert_eq!(r.order.remaining_count_val(), Some(3));
+
+        let executed: KalshiOrderResponseV2 = serde_json::from_str(
+            r#"{"order_id":"o2","fill_count":"2.00","remaining_count":"0.00",
+                "average_fill_price":"0.530000","average_fee_paid":"0.010000","ts_ms":1}"#,
+        )
+        .unwrap();
+        let e = executed.into_legacy();
+        assert_eq!(e.order.status, "executed");
+        assert_eq!(e.order.filled_count(), 2, "v2 fills must parse, never 0");
+        assert_eq!(e.order.total_fill_cost_cents(), 106, "2 × 53¢ notional");
+
+        let canceled: KalshiOrderResponseV2 = serde_json::from_str(
+            r#"{"order_id":"o3","fill_count":"0.00","remaining_count":"0.00","ts_ms":1}"#,
+        )
+        .unwrap();
+        assert_eq!(canceled.into_legacy().order.status, "canceled");
     }
 
     /// A cancel response can carry fills that landed before the cancel (the
