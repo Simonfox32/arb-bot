@@ -2646,11 +2646,26 @@ impl ExecutionEngine {
                     ArbType::PolyYesKalshiNo => pair.poly_yes_token.to_string(),
                     _ => pair.poly_no_token.to_string(),
                 };
+                // Maker-specific size cap (the ping-run knob). Capping AFTER
+                // confirmation can push the hedge under Poly's $1 min notional;
+                // when the capped quantity cannot clear it, reject rather than
+                // enter a trade whose hedge order is unplaceable.
+                let maker_qty = max_contracts.min(maker.cfg().max_contracts);
+                if maker_qty * confirmed.poly_exec_price_cents < 100 {
+                    self.release_in_flight_delayed(market_id);
+                    return Ok(ExecutionResult {
+                        market_id,
+                        success: false,
+                        profit_cents,
+                        latency_ns: latency_to_exec,
+                        error: Some("MAKER_QTY_UNDER_MIN_NOTIONAL"),
+                    });
+                }
                 // Live maker placements reserve worst-case cost against the
                 // cached balances, mirroring the taker path below.
                 if maker.live() && balance_gate_enabled {
-                    let kalshi_cost = max_contracts * confirmed.kalshi_exec_price_cents;
-                    let poly_cost = max_contracts * confirmed.poly_max_price_cents;
+                    let kalshi_cost = maker_qty * confirmed.kalshi_exec_price_cents;
+                    let poly_cost = maker_qty * confirmed.poly_max_price_cents;
                     if self.kalshi_balance_cents.load(Ordering::Relaxed) != i64::MAX {
                         self.kalshi_balance_cents.fetch_sub(kalshi_cost, Ordering::Relaxed);
                     }
@@ -2665,7 +2680,7 @@ impl ExecutionEngine {
                     kalshi_ticker: pair.kalshi_market_ticker.to_string(),
                     rest_side,
                     rest_price_cents: confirmed.kalshi_exec_price_cents,
-                    qty: max_contracts,
+                    qty: maker_qty,
                     poly_token,
                     poly_detect_cents: confirmed.poly_exec_price_cents,
                     poly_max_price_cents: confirmed.poly_max_price_cents,
