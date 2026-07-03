@@ -1141,7 +1141,14 @@ impl MakerEngine {
             self.breaker.record_realized_pnl_cents(pnl);
         }
         let outcome = lc.outcome();
-        let resolved = self.resolved_trades.fetch_add(1, Ordering::Relaxed) + 1;
+        // Only FILLED lifecycles count toward the halt threshold: a ping run
+        // ("halt after N trades") wants N real fills resolved, not N empty
+        // TTL expiries — no-fill rests cost nothing and keep cycling.
+        let resolved = if lc.filled > 0 {
+            self.resolved_trades.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.resolved_trades.load(Ordering::Relaxed)
+        };
         info!(
             "[MAKER] resolved #{} {:?} {} filled={} hedged={} unwound={} pnl={}¢",
             resolved, outcome, req.description, lc.filled, lc.hedged, lc.unwound, pnl
